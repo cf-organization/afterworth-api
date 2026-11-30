@@ -76,6 +76,21 @@ jobs:
       - name: Inviter name privacy (container)
         run: npm run verify:inviter-privacy
 
+      # ★ LIVE FILE PROTECTION (container). Builds db/bootstrap + 0065 + 0070 and drives the real removal
+      # orchestration (lib/storage/guardedRemoval.ts) against the real SQL with a SCRIPTED storage remover —
+      # no storage service, no stored file. It first REPRODUCES the defect on the pre-0070 database (a live
+      # file's object removed by a pending purge), then proves for the owner-immediate purge, the scheduled
+      # purge and the orphan sweep that a live or newly attached path never reaches the remover, that a path
+      # claimed for deletion can never be attached, and that a retired object is still removed and retried.
+      # Two connections prove the ordering with an observed wait; eleven mutants prove the checks can fail.
+      # It also holds the handoff after the gate has committed (queue row deleted or repointed, estate
+      # deleted), enters the real owner route against a real outbox row, and runs every SQL block in
+      # docs/live-file-protection.md verbatim. Last, it starts a disposable PostgREST
+      # (public.ecr.aws/supabase/postgrest:v14.10) in front of the same database and drives the production
+      # client and decoders over HTTP. Exits 2 without Docker.
+      - name: Live file protection (container)
+        run: npm run verify:live-file-protection
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:
