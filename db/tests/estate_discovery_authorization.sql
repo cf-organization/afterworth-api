@@ -37,6 +37,21 @@ begin
                                      'Northbank', '1234', 1299900);
 end $$;
 
+-- ★ 0071: A SEALED ASSET IS IN NO NON-OWNER PROJECTION, AND `sealed` IS WHAT AN ASSET IS BORN AS. Left
+-- alone, every tier assertion below would be measured against an inventory the viewer is told nothing
+-- about, and "range_only withholds counts" would pass because there was nothing to count. The owner's
+-- assets are made shareable here so the ladder has something to ration. What a SEALED asset does is
+-- the subject of db/tests/inventory_sensitivity_disclosure_authorization.sql, not of this file.
+update public.estate_assets set sensitivity = 'medium'
+ where estate_id = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+do $$
+begin
+  if (select count(*) from public.estate_assets
+       where estate_id = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa' and archived_at is null and sensitivity = 'medium') < 2 then
+    raise exception 'FAIL: the discovery fixture holds fewer than two shareable assets — the ladder assertions would be vacuous';
+  end if;
+end $$;
+
 -- Memberships. A membership alone must confer NO inventory disclosure — that is asserted below.
 insert into public.estate_memberships (estate_id, user_id, role, status) values
   ('aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa', '44444444-4444-4444-8444-444444444444', 'beneficiary', 'approved'),

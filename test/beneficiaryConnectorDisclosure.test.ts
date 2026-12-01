@@ -20,8 +20,14 @@ const MIRRORS: Record<string, string> = {
   effective_balance_tier: "db/functions/effective_balance_tier.sql",
   list_estate_assets: "db/functions/list_estate_assets.sql",
   get_estate_net_worth: "db/functions/get_estate_net_worth.sql",
-  get_estate_discovery: "db/functions/estate_discovery_rpcs.sql",
 };
+/**
+ * ★ get_estate_discovery LEFT THIS LIST WITH 0071, AND IS NOT UNPINNED. 0071 re-creates the function
+ *   (0066's body plus the per-asset sharing-level filter), so the mirror now equals 0071, and
+ *   test/inventorySharingLevelDisclosure.test.ts holds it there — and holds 0071 to 0066's text
+ *   everywhere except the named additions, so nothing 0066 decided can be dropped by the newer file.
+ *   The structural rules below read 0066's own text, and reach the deployed body through that pin.
+ */
 const SUITE = "db/tests/beneficiary_connector_disclosure_authorization.sql";
 const read = (rel: string) => readFileSync(join(ROOT, rel), "utf8");
 /** `--` comments blanked (strings kept), whitespace collapsed — the comparison is about code. */

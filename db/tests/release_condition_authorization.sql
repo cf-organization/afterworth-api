@@ -716,7 +716,10 @@ begin
 
   -- CHANGE THE HIDDEN WORLD — a new asset in a new category, the most observable change available.
   perform set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
-  select public.create_estate_asset(A, 'artwork', 'A painting', null, null, null, null, null, null, 4200000)
+  -- ★ 0071: every fixture asset in this file is created SHAREABLE ('medium'), not at the `sealed`
+  --   default. A sealed asset is in no non-owner projection, so a "discloses nothing" assertion over
+  --   sealed fixtures would pass for that reason alone and stop measuring the gate it is named for.
+  select public.create_estate_asset(A, 'artwork', 'A painting', 'medium', null, null, null, null, null, 4200000)
     into v_asset;
 
   select harness_rc.composed(BEN, A) into v_after;
@@ -947,7 +950,7 @@ begin
   -- ONE inventory asset in ONE category, with a distinctive exact value — the single-asset-oracle
   -- fixture. Created through the real door, as the owner.
   perform set_config('request.jwt.claim.sub', OWNER_D::text, true);
-  select public.create_estate_asset(D, 'artwork', 'One painting', null, null, null, null, null, null, 4213700)
+  select public.create_estate_asset(D, 'artwork', 'One painting', 'medium', null, null, null, null, null, 4213700)
     into ASSET_D;
   -- Financial rows so the LEGACY surfaces have something they COULD disclose.
   insert into public.normalized_assets (estate_id, connection_id, institution_name, asset_group, balance_cents, currency)

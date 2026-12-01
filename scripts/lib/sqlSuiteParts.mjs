@@ -180,6 +180,10 @@ export const SQL_SUITE_PARTS = Object.freeze([
   //   choice returns what its name says, scope never leaks across estates, aal2 creates no grant,
   //   and the total's precision test is asserted with arithmetic. It owns and removes its fixture.
   'db/tests/beneficiary_connector_disclosure_authorization.sql',
+  // ★ 0071, AFTER the connector suite and BEFORE the exit matrix. The pilot's shape — a Low savings
+  // account and a Sealed collectible — plus two accounts in ONE category whose sum crosses a bracket,
+  // so a sealed asset re-entering a count or a sum is a different number, not a matching one.
+  'db/tests/inventory_sensitivity_disclosure_authorization.sql',
   'db/tests/phase10_exit_matrix.sql',
 ]);
 

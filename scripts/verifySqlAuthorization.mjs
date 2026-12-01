@@ -404,6 +404,8 @@ for (const sentinel of [
   'ALL SURVIVOR MODE ASSERTIONS PASSED',
   'ALL FIDUCIARY CAPACITY ASSERTIONS PASSED',
   'ALL EXECUTOR WORKSPACE ASSERTIONS PASSED',
+  // ★ 0071. Listed the day the suite was added, not found missing later.
+  'ALL INVENTORY SENSITIVITY ASSERTIONS PASSED',
   'ALL PHASE 10-F EXIT MATRIX ASSERTIONS PASSED',
 ]) {
   if (!combined.includes(sentinel)) {

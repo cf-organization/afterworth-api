@@ -37,10 +37,14 @@ const ROLES = new Set(["beneficiary", "professional_delegate"]);
 const TIERS = new Set([
   "hidden", "range_only", "category_summary", "limited_detail", "full_detail",
 ]);
-// B2b: the asset-disclosure category grants (category-scoped, no document_id). Mirrors the
-// access_grants.category CHECK for assets; create_asset_grant enforces the write-time ceiling.
+// B2b: the asset-disclosure category grants (category-scoped, no document_id). Mirrors the list
+// create_asset_grant itself accepts; that routine enforces ownership and the write-time ceiling.
+// `estate_inventory` ("What the estate holds") was missing here while the routine and the app both
+// had it, so the route refused every inventory grant before the database was asked.
+// test/vaultGrantsCreateAssetRoute.test.ts pins this list against the routine's own.
 const ASSET_CATEGORIES = new Set([
   "account_balances", "institution_names", "total_asset_value", "linked_account_details",
+  "estate_inventory",
 ]);
 const GRANT_COLUMNS =
   "id, estate_id, grantee_user_id, grantee_role, professional_type, document_id, " +
