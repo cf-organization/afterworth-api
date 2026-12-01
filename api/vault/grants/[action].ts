@@ -1,5 +1,6 @@
 /**
- * POST /api/vault/grants/[action]   where action ∈ {create, create_asset, revoke, approve, list, list_asset, update_asset, update_document}
+ * POST /api/vault/grants/[action]   where action ∈ {create, create_asset, revoke, approve, list, list_asset, update_asset, update_document,
+ *                                                    file_view_state, allow_file_view, turn_off_file_view, open_file}
  *
  * ONE serverless function serving all four document-grant routes — consolidated to fit the
  * Vercel Hobby 12-function-per-deployment cap (matches the access-requests/[action].ts
@@ -22,6 +23,10 @@
  *   list_asset  { estateId, granteeUserId }                               -> { grants: [] }  (RLS-scoped, category grants, active)
  *   update_asset    { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, category)
  *   update_document { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, document)
+ *   file_view_state    { documentId }                                    -> { fileVersion, grants: [{ grantId, eligible, allowed }] }  (owner)
+ *   allow_file_view    { documentId, grantId, fileVersion }              -> { result, fileVersion }  (owner; 409 if the file changed or the grant is not eligible)
+ *   turn_off_file_view { grantId }                                       -> { result }  (owner)
+ *   open_file          { documentId }                                    -> the file's bytes, or 404 file_not_available (no reason given)
  * Errors (RPC SQLSTATE -> HTTP, message passed through): 42501->403, 23505->409, P0001->400,
  *   else 502. 401 auth, 400 bad body, 404 unknown action, 405 method.
  */
@@ -30,9 +35,54 @@ import { enforce } from "../../../lib/rateLimit.js";
 import { verifyJwt, getAuthedSupabaseClient, AuthError } from "../../../lib/auth.js";
 import type { PostgrestError } from "@supabase/supabase-js";
 import { type GrantRow, toGrantWire, grantRpcErrorResponse } from "../../../lib/grants.js";
+import { createClient } from "@supabase/supabase-js";
+import {
+  type FileViewingDeps, allowDocumentFileView, openDocumentFile, readFileViewState, turnOffDocumentFileView,
+} from "../../../lib/vault/fileViewing.js";
+
+const DOCUMENTS_BUCKET = "documents";
+
+/**
+ * The real collaborators for lib/vault/fileViewing.ts. Routines run AS THE CALLER (their JWT). The
+ * service role is used for exactly one thing — reading the one stored object a routine has just
+ * authorized — and is created only when that read is about to happen.
+ */
+function fileViewingDeps(jwt: string): FileViewingDeps {
+  const authed = getAuthedSupabaseClient(jwt);
+  return {
+    rpc: async (fn, args) => {
+      const { data, error } = await authed.rpc(fn, args);
+      return { data, error: error ? { code: error.code, message: error.message } : null };
+    },
+    download: async (path) => {
+      const supabaseUrl = process.env.SUPABASE_URL;
+      const serviceKey = process.env.SUPABASE_SECRET_KEY;
+      if (!supabaseUrl || !serviceKey) {
+        console.error("vault file viewing: SUPABASE_URL / SUPABASE_SECRET_KEY not configured");
+        return null;
+      }
+      const admin = createClient(supabaseUrl, serviceKey, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      });
+      const { data: blob, error } = await admin.storage.from(DOCUMENTS_BUCKET).download(path);
+      if (error || !blob) return null;
+      return new Uint8Array(await blob.arrayBuffer());
+    },
+    sha256Hex: async (bytes) => {
+      const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    },
+    log: (message) => console.error(message),
+  };
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ACTIONS = new Set(["create", "create_asset", "revoke", "approve", "list", "list_asset", "update_asset", "update_document"]);
+const ACTIONS = new Set([
+  "create", "create_asset", "revoke", "approve", "list", "list_asset", "update_asset", "update_document",
+  // Vault file viewing (migration 0072). They live in this function because the deployment is at the
+  // Hobby 12-function ceiling; all four are thin calls into lib/vault/fileViewing.ts.
+  "file_view_state", "allow_file_view", "turn_off_file_view", "open_file",
+]);
 const ROLES = new Set(["beneficiary", "professional_delegate"]);
 const TIERS = new Set([
   "hidden", "range_only", "category_summary", "limited_detail", "full_detail",
@@ -140,6 +190,35 @@ export async function POST(req: Request): Promise<Response> {
   const rateLimitResponse = await enforce(req, `vault_grants_${action}`);
   if (rateLimitResponse) {
     return rateLimitResponse;
+  }
+
+  // ----- Vault file viewing (0072). Each is decided by its routine; see lib/vault/fileViewing.ts. -----
+  if (action === "open_file") {
+    //   { documentId } -> the file's bytes, or 404 file_not_available with no reason.
+    const documentId = typeof o.documentId === "string" ? o.documentId.trim() : "";
+    if (!UUID_RE.test(documentId)) return errorResponse(400, "invalid_request");
+    return openDocumentFile(fileViewingDeps(user.jwt), documentId);
+  }
+  if (action === "file_view_state") {
+    //   { documentId } -> { fileVersion, grants: [{ grantId, eligible, allowed }] }   (owner only)
+    const documentId = typeof o.documentId === "string" ? o.documentId.trim() : "";
+    if (!UUID_RE.test(documentId)) return errorResponse(400, "invalid_request");
+    const state = await readFileViewState(fileViewingDeps(user.jwt), documentId);
+    return state instanceof Response ? state : jsonResponse(200, state);
+  }
+  if (action === "allow_file_view") {
+    //   { documentId, grantId, fileVersion } -> { result: "allowed" | "already_allowed", fileVersion }
+    const documentId = typeof o.documentId === "string" ? o.documentId.trim() : "";
+    const grantId = typeof o.grantId === "string" ? o.grantId.trim() : "";
+    const fileVersion = typeof o.fileVersion === "number" && Number.isInteger(o.fileVersion) && o.fileVersion >= 1 ? o.fileVersion : null;
+    if (!UUID_RE.test(documentId) || !UUID_RE.test(grantId) || fileVersion === null) return errorResponse(400, "invalid_request");
+    return allowDocumentFileView(fileViewingDeps(user.jwt), { documentId, grantId, fileVersion });
+  }
+  if (action === "turn_off_file_view") {
+    //   { grantId } -> { result: "turned_off" | "already_off" }
+    const grantId = typeof o.grantId === "string" ? o.grantId.trim() : "";
+    if (!UUID_RE.test(grantId)) return errorResponse(400, "invalid_request");
+    return turnOffDocumentFileView(fileViewingDeps(user.jwt), grantId);
   }
 
   const supabase = getAuthedSupabaseClient(user.jwt);

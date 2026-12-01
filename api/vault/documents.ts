@@ -37,6 +37,7 @@ import {
   getAuthedSupabaseClient,
   AuthError,
 } from "../../lib/auth.js";
+import { readOpenableDocumentIds } from "../../lib/vault/fileViewing.js";
 
 interface DocumentsRequestBody {
   estateId: string;
@@ -111,7 +112,7 @@ function authErrorResponse(err: AuthError): Response {
  * the DB / resolution (no longer placeholders). doc_type passes through unchanged
  * because the DB vocabulary matches the iOS DocumentCategory raw values exactly.
  */
-function toWire(row: DocumentRow, tier: string): Record<string, unknown> {
+function toWire(row: DocumentRow, tier: string, canOpenFile: boolean): Record<string, unknown> {
   const full = tier === "full_detail";
   return {
     id: row.id,
@@ -128,6 +129,9 @@ function toWire(row: DocumentRow, tier: string): Record<string, unknown> {
     sensitivity: row.sensitivity, // REAL — from documents.sensitivity
     visibilityTier: tier, // REAL — resolved per grant / owner inherency
     status: "active",
+    // A DISPLAY HINT (0072): whether an Open control is worth drawing for this caller. It is never
+    // permission — every open is decided by authorize_document_file_open at request time.
+    canOpenFile,
   };
 }
 
@@ -225,7 +229,15 @@ export async function POST(req: Request): Promise<Response> {
   };
 
   const rows = (data ?? []) as DocumentRow[];
-  const documents = rows.map((row) => toWire(row, effectiveTier(row)));
+  // Which rows the caller could open right now. Empty on a database without 0072, and on any error.
+  const openable = await readOpenableDocumentIds(
+    async (fn, args) => {
+      const { data: d, error: e } = await supabase.rpc(fn, args);
+      return { data: d, error: e ? { code: e.code, message: e.message } : null };
+    },
+    body.estateId,
+  );
+  const documents = rows.map((row) => toWire(row, effectiveTier(row), openable.has(row.id.toLowerCase())));
 
   return jsonResponse(200, { documents });
 }

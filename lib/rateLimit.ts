@@ -93,6 +93,12 @@ const REGISTRY: Record<string, BucketConfig> = {
   connections_refresh:           { tier: 2, keyBy: "user", limit: 20, window: "1 m" },
   // RLS-scoped reads: 30/min.
   vault_grants_list:             { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
+  // Vault file viewing (0072). The routines are the boundary; these bound a scripted pull. An open
+  // reads a whole stored object, so it gets its own, lower ceiling than a list.
+  vault_grants_file_view_state:    { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
+  vault_grants_allow_file_view:    { tier: 2, keyBy: "user", limit: 20, window: "1 m" },
+  vault_grants_turn_off_file_view: { tier: 2, keyBy: "user", limit: 20, window: "1 m" }, // security-positive; must not block on outage
+  vault_grants_open_file:          { tier: 2, keyBy: "user", limit: 20, window: "1 m" },
   vault_grants_list_asset:       { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
   vault_documents:               { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
   vault_members:                 { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
