@@ -323,7 +323,10 @@ begin
 
   -- ONE asset in ONE category with a distinctive exact value: the single-asset oracle fixture.
   perform set_config('request.jwt.claim.sub', OWNER_S::text, true);
-  select public.create_estate_asset(S, 'artwork', 'RS painting', null, null, null, null, null, null, 3311900)
+  -- ★ 0071: every fixture asset in this file is created SHAREABLE ('medium'), not at the `sealed`
+  --   default. A sealed asset is in no non-owner projection, so a "discloses nothing" assertion over
+  --   sealed fixtures would pass for that reason alone and stop measuring the gate it is named for.
+  select public.create_estate_asset(S, 'artwork', 'RS painting', 'medium', null, null, null, null, null, 3311900)
     into ASSET_S;
   -- Financial rows so the LEGACY surfaces have something they COULD disclose at released.
   insert into public.normalized_assets (estate_id, connection_id, institution_name, asset_group, balance_cents, currency)

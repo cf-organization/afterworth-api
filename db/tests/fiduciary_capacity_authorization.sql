@@ -123,7 +123,10 @@ begin
   values (S, OWN_, 'primary_user', 'approved'), (S, SUBJ, 'beneficiary', 'approved');
 
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'FC control piece', null, null, null, null, null, null, 4200000);
+  -- ★ 0071: every fixture asset in this file is created SHAREABLE ('medium'), not at the `sealed`
+  --   default. A sealed asset is in no non-owner projection, so a "discloses nothing" assertion over
+  --   sealed fixtures would pass for that reason alone and stop measuring the gate it is named for.
+  perform public.create_estate_asset(S, 'artwork', 'FC control piece', 'medium', null, null, null, null, null, 4200000);
 
   before_ := harness_fc.composed(SUBJ, S);
 
@@ -161,7 +164,7 @@ begin
   values (S, OWN_, 'primary_user', 'approved'), (S, SUBJ, 'beneficiary', 'approved');
 
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'Orthogonality piece', null, null, null, null, null, null, 9900000);
+  perform public.create_estate_asset(S, 'artwork', 'Orthogonality piece', 'medium', null, null, null, null, null, 9900000);
   insert into public.access_grants (estate_id, grantee_user_id, grantee_role, category, visibility_tier, release_condition, granted_by_user_id)
   values (S, SUBJ, 'beneficiary', 'estate_inventory', 'category_summary', 'immediately', OWN_);
 
@@ -211,7 +214,7 @@ begin
   values (S, OWN_, 'primary_user', 'approved'), (S, RICH, 'beneficiary', 'approved');
 
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'Converse piece', null, null, null, null, null, null, 7700000);
+  perform public.create_estate_asset(S, 'artwork', 'Converse piece', 'medium', null, null, null, null, null, 7700000);
   -- The most generous grant the vocabulary permits.
   insert into public.access_grants (estate_id, grantee_user_id, grantee_role, category, visibility_tier, release_condition, granted_by_user_id)
   values (S, RICH, 'beneficiary', 'estate_inventory', 'full_detail', 'immediately', OWN_);
@@ -258,8 +261,8 @@ begin
   values (S_EX, OWN_, 'primary_user', 'approved'), (S_TR, OWN_, 'primary_user', 'approved');
 
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S_EX, 'artwork', 'Capacity piece', null, null, null, null, null, null, 1300000);
-  perform public.create_estate_asset(S_TR, 'artwork', 'Capacity piece', null, null, null, null, null, null, 1300000);
+  perform public.create_estate_asset(S_EX, 'artwork', 'Capacity piece', 'medium', null, null, null, null, null, 1300000);
+  perform public.create_estate_asset(S_TR, 'artwork', 'Capacity piece', 'medium', null, null, null, null, null, 1300000);
 
   perform harness_fc.designate(S_EX, EX, 'executor');
   perform harness_fc.designate(S_TR, TR, 'trustee');
@@ -308,7 +311,7 @@ begin
   insert into public.estate_memberships (estate_id, user_id, role, status)
   values (S, OWN_, 'primary_user', 'approved');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'Lifecycle piece', null, null, null, null, null, null, 5100000);
+  perform public.create_estate_asset(S, 'artwork', 'Lifecycle piece', 'medium', null, null, null, null, null, 5100000);
   perform harness_fc.designate(S, EX, 'executor');
 
   base := harness_fc.composed(EX, S);

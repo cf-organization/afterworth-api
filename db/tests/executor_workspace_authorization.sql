@@ -107,7 +107,10 @@ begin
   values (S, OWN_, 'primary_user', 'approved'), (S, SUBJ, 'beneficiary', 'approved');
 
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'EW piece', null, null, null, null, null, null, 8800000);
+  -- ★ 0071: every fixture asset in this file is created SHAREABLE ('medium'), not at the `sealed`
+  --   default. A sealed asset is in no non-owner projection, so a "discloses nothing" assertion over
+  --   sealed fixtures would pass for that reason alone and stop measuring the gate it is named for.
+  perform public.create_estate_asset(S, 'artwork', 'EW piece', 'medium', null, null, null, null, null, 8800000);
   insert into public.access_grants (estate_id, grantee_user_id, grantee_role, category, visibility_tier, release_condition, granted_by_user_id)
   values (S, SUBJ, 'beneficiary', 'estate_inventory', 'category_summary', 'immediately', OWN_);
 
@@ -213,12 +216,12 @@ begin
 
   -- Change the hidden world in seven independent ways.
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'Hidden piece one', null, null, null, null, null, null, 1234500);
+  perform public.create_estate_asset(S, 'artwork', 'Hidden piece one', 'medium', null, null, null, null, null, 1234500);
   -- ★ A SUBTYPE FROM A DIFFERENT PARENT CATEGORY, so this genuinely adds a new category to the
   -- inventory. `realEstate` is a CATEGORY key, not a subtype — passing it here is the
   -- `unknown_subtype` mistake the taxonomy rule exists to prevent.
-  perform public.create_estate_asset(S, 'secondaryProperty', 'Hidden new category', null, null, null, null, null, null, 99000000);
-  perform public.create_estate_asset(S, 'artwork', 'Hidden piece two', null, null, null, null, null, null, 4200);
+  perform public.create_estate_asset(S, 'secondaryProperty', 'Hidden new category', 'medium', null, null, null, null, null, 99000000);
+  perform public.create_estate_asset(S, 'artwork', 'Hidden piece two', 'medium', null, null, null, null, null, 4200);
   insert into public.estate_memberships (estate_id, user_id, role, status) values (S, BEN2, 'beneficiary', 'approved');
   insert into public.access_grants (estate_id, grantee_user_id, grantee_role, category, visibility_tier, release_condition, granted_by_user_id)
   values (S, BEN2, 'beneficiary', 'estate_inventory', 'full_detail', 'immediately', OWN_);
@@ -270,7 +273,7 @@ begin
   insert into public.estate_designations (estate_id, user_id, designation_type, status)
   values (S, EX, 'executor', 'active');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'Vocabulary piece', null, null, null, null, null, null, 5500000);
+  perform public.create_estate_asset(S, 'artwork', 'Vocabulary piece', 'medium', null, null, null, null, null, 5500000);
   perform set_config('request.jwt.claim.sub', EX::text, true);
   perform public.initiate_death_verification_case(S);
 
@@ -314,7 +317,7 @@ begin
   insert into public.estate_designations (estate_id, user_id, designation_type, status)
   values (S, EX, 'executor', 'active');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'Lifecycle piece', null, null, null, null, null, null, 7000000);
+  perform public.create_estate_asset(S, 'artwork', 'Lifecycle piece', 'medium', null, null, null, null, null, 7000000);
 
   d_base := harness_ew.disclosure(EX, S);
 
@@ -400,7 +403,7 @@ begin
   insert into public.estate_memberships (estate_id, user_id, role, status)
   values (S, OWN_, 'primary_user', 'approved'), (S, BEN, 'beneficiary', 'approved');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'Lockdown piece', null, null, null, null, null, null, 3300000);
+  perform public.create_estate_asset(S, 'artwork', 'Lockdown piece', 'medium', null, null, null, null, null, 3300000);
   insert into public.access_grants (estate_id, grantee_user_id, grantee_role, category, visibility_tier, release_condition, granted_by_user_id)
   values (S, BEN, 'beneficiary', 'estate_inventory', 'category_summary', 'immediately', OWN_);
 

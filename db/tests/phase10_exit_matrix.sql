@@ -189,9 +189,12 @@ begin
   before_json := harness_exit.composed(BENE, X);
 
   perform set_config('request.jwt.claim.sub', OWNER_X::text, true);
-  perform public.create_estate_asset(X, 'primaryResidence', 'Hidden house', null, null, 'US', 'Vermont',
+  -- ★ 0071: every fixture asset in this file is created SHAREABLE ('medium'), not at the `sealed`
+  --   default. A sealed asset is in no non-owner projection, so a "discloses nothing" assertion over
+  --   sealed fixtures would pass for that reason alone and stop measuring the gate it is named for.
+  perform public.create_estate_asset(X, 'primaryResidence', 'Hidden house', 'medium', null, 'US', 'Vermont',
                                      null, null, 91000000);
-  perform public.create_estate_asset(X, 'chequingAccount', 'Hidden account', null, null, null, null,
+  perform public.create_estate_asset(X, 'chequingAccount', 'Hidden account', 'medium', null, null, null,
                                      'Northbank', 'h1', 4200000);
 
   after_json := harness_exit.composed(BENE, X);
@@ -227,7 +230,7 @@ begin
   -- a test that hand-writes a state the product cannot produce is testing a state that cannot occur.
   perform set_config('request.jwt.claim.sub', OWNER_X::text, true);
   set local role authenticated;
-  perform public.create_estate_asset(X, 'primaryResidence', 'Archived house', null, null, 'US', 'Maine',
+  perform public.create_estate_asset(X, 'primaryResidence', 'Archived house', 'medium', null, 'US', 'Maine',
                                      null, null, 55000000);
   perform public.archive_estate_asset(
     (select a.id from public.estate_assets a where a.estate_id = X and a.label = 'Archived house'));
@@ -268,7 +271,7 @@ begin
   -- it is WIDER than the value it contains — and a category holding exactly one asset is where that
   -- is easiest to get wrong, because the "aggregate" and the item are the same number.
   perform set_config('request.jwt.claim.sub', OWNER_X::text, true);
-  perform public.create_estate_asset(X, 'jewellery', 'Single valuable', null, null, null, null,
+  perform public.create_estate_asset(X, 'jewellery', 'Single valuable', 'medium', null, null, null,
                                      null, null, 3777700);
   exact_v := 3777700;
 
@@ -326,7 +329,7 @@ begin
   before_json := harness_exit.readiness(BENE, X);
   n := coalesce((harness_exit.readiness(OWNER_X, X)->>'finding_count')::int, -1);
   perform set_config('request.jwt.claim.sub', OWNER_X::text, true);
-  perform public.create_estate_asset(X, 'brokerageAccount', 'No-document asset', null, null, null, null,
+  perform public.create_estate_asset(X, 'brokerageAccount', 'No-document asset', 'medium', null, null, null,
                                      'Broker', null, null);
   after_json := harness_exit.readiness(BENE, X);
   if before_json::text is distinct from after_json::text then
@@ -441,7 +444,7 @@ begin
 
   perform set_config('request.jwt.claim.sub', OWNER_X::text, true);
   set local role authenticated;
-  perform public.create_estate_asset(X, 'chequingAccount', 'Quiet asset', null, null, null, null,
+  perform public.create_estate_asset(X, 'chequingAccount', 'Quiet asset', 'medium', null, null, null,
                                      'Northbank', 'q1', 999900);
   reset role;
   perform harness_exit.grant(X, OWNER_X, DELE, 'professional_delegate', 'category_summary');

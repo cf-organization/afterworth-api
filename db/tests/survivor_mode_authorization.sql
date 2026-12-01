@@ -96,7 +96,10 @@ begin
   insert into public.estate_memberships (estate_id, user_id, role, status)
   values (S, OWN_, 'primary_user', 'approved'), (S, BEN, 'beneficiary', 'approved');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'SV control piece', null, null, null, null, null, null, 2500000);
+  -- ★ 0071: every fixture asset in this file is created SHAREABLE ('medium'), not at the `sealed`
+  --   default. A sealed asset is in no non-owner projection, so a "discloses nothing" assertion over
+  --   sealed fixtures would pass for that reason alone and stop measuring the gate it is named for.
+  perform public.create_estate_asset(S, 'artwork', 'SV control piece', 'medium', null, null, null, null, null, 2500000);
 
   -- An IMMEDIATELY grant must disclose, or every "nothing moved" assertion below is vacuous.
   perform harness_dv.grant_inventory(S, OWN_, BEN, 'beneficiary', 'category_summary', 'immediately');
@@ -141,7 +144,7 @@ begin
   values (S, EXEC_, 'executor', 'active');
 
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'SV painting', null, null, null, null, null, null, 4400000);
+  perform public.create_estate_asset(S, 'artwork', 'SV painting', 'medium', null, null, null, null, null, 4400000);
   insert into public.normalized_assets (estate_id, connection_id, institution_name, asset_group, balance_cents, currency)
   values (S, gen_random_uuid(), 'SV Bank', 'cashBank', 9100000, 'USD');
 
@@ -183,7 +186,7 @@ begin
     insert into public.estate_memberships (estate_id, user_id, role, status)
     values (H, HOWN, 'primary_user', 'approved'), (H, HBEN, 'beneficiary', 'approved');
     perform set_config('request.jwt.claim.sub', HOWN::text, true);
-    perform public.create_estate_asset(H, 'artwork', 'SV halted piece', null, null, null, null, null, null, 3300000);
+    perform public.create_estate_asset(H, 'artwork', 'SV halted piece', 'medium', null, null, null, null, null, 3300000);
     perform harness_dv.grant_inventory(H, HOWN, HBEN, 'beneficiary', 'category_summary', 'after_verified_death');
     declare h_base jsonb := harness_sv.composed(HBEN, H);
     begin
@@ -278,8 +281,8 @@ begin
     (S, A, 'beneficiary', 'approved'),
     (S, B, 'beneficiary', 'approved');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'G2 painting', null, null, null, null, null, null, 5100000);
-  perform public.create_estate_asset(S, 'secondaryProperty', 'G2 house', null, null, null, null, null, null, 88000000);
+  perform public.create_estate_asset(S, 'artwork', 'G2 painting', 'medium', null, null, null, null, null, 5100000);
+  perform public.create_estate_asset(S, 'secondaryProperty', 'G2 house', 'medium', null, null, null, null, null, 88000000);
 
   -- Two DIFFERENT owner-authored grants: A gets inventory at category_summary; B gets nothing.
   perform harness_dv.grant_inventory(S, OWN_, A, 'beneficiary', 'category_summary', 'after_verified_death');
@@ -334,7 +337,7 @@ begin
   insert into public.estate_memberships (estate_id, user_id, role, status) values
     (S, OWN_, 'primary_user', 'approved'), (S, V, 'beneficiary', 'approved');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'G3 piece', null, null, null, null, null, null, 6200000);
+  perform public.create_estate_asset(S, 'artwork', 'G3 piece', 'medium', null, null, null, null, null, 6200000);
 
   perform harness_sv.drive(S, 'death_verification_pending');
   perform harness_sv.drive(S, 'death_verified');
@@ -403,7 +406,7 @@ begin
     (S, OWN_, 'primary_user', 'approved'), (S, V, 'beneficiary', 'approved');
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
   -- ONE asset in ONE category: the single-item oracle fixture.
-  perform public.create_estate_asset(S, 'artwork', 'AG lone piece', null, null, null, null, null, null, 3717700);
+  perform public.create_estate_asset(S, 'artwork', 'AG lone piece', 'medium', null, null, null, null, null, 3717700);
 
   perform harness_dv.grant_inventory(S, OWN_, V, 'beneficiary', 'category_summary', 'after_verified_death');
   perform harness_sv.drive(S, 'death_verification_pending');
@@ -433,7 +436,7 @@ begin
   -- so use an ARCHIVED asset — withdrawn material must never rejoin an aggregate).
   before_ := harness_sv.composed(V, S);
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  select public.create_estate_asset(S, 'secondaryProperty', 'AG hidden house', null, null, null, null, null, null, 91000000)
+  select public.create_estate_asset(S, 'secondaryProperty', 'AG hidden house', 'medium', null, null, null, null, null, 91000000)
     into v_asset;
   perform public.archive_estate_asset(v_asset);
   after_ := harness_sv.composed(V, S);
@@ -446,7 +449,7 @@ begin
   -- ★ POSITIVE CONTROL: an UNARCHIVED asset in the granted category DOES move it, so the
   -- equivalence above is not measuring a frozen instrument.
   perform set_config('request.jwt.claim.sub', OWN_::text, true);
-  perform public.create_estate_asset(S, 'artwork', 'AG second piece', null, null, null, null, null, null, 1200000);
+  perform public.create_estate_asset(S, 'artwork', 'AG second piece', 'medium', null, null, null, null, null, 1200000);
   ctrl := harness_sv.composed(V, S);
   if ctrl::text is not distinct from after_::text then
     raise exception 'FAIL[control]: an AUTHORIZED change did not move the payload — the equivalence '

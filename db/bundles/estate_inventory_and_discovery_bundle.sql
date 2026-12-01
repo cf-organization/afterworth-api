@@ -2564,6 +2564,15 @@ grant  execute on function public.inventory_disclosure_tier(uuid, uuid) to authe
 --   limited_detail   → + per-item labels and institution names. Still no exact value.
 --   full_detail      → + exact values, reference hints and jurisdiction.
 --
+-- ★ AN ASSET'S OWN SHARING LEVEL DECIDES WHETHER IT CAN BE PART OF ANY OF THE ABOVE (0071). The ladder
+-- says HOW MUCH a viewer learns about the inventory; `estate_assets.sensitivity` says WHICH assets are
+-- in the inventory they are told about. A non-owner's categories, counts, brackets and item rows are
+-- built only from assets `document_grantable(<their grant's role>, <the asset's sensitivity>)` allows —
+-- the estate's one existing ceiling, the one a document meets. Sealed reaches nobody but the owner;
+-- Restricted reaches a professional delegate and never a beneficiary. An ineligible asset contributes
+-- no category, no count and no value: a category holding only such assets is not returned at all.
+-- Before 0071 the column was stored, defaulted to `sealed`, shown to the owner — and read by nothing.
+--
 -- ★ ARCHIVED ASSETS ARE NEVER DISCLOSED TO A NON-OWNER. The owner removed them from the inventory;
 -- surfacing them to a survivor would overstate the estate at the worst possible moment.
 --
@@ -2580,6 +2589,7 @@ as $function$
 declare
   v_uid        uuid := auth.uid();
   v_tier       text;
+  v_inv_role   text;
   v_is_owner   boolean;
   v_member     boolean;
   v_categories jsonb;
@@ -2603,6 +2613,21 @@ begin
   v_is_owner := public.is_estate_owner(p_estate);
   v_member   := public.is_estate_member(p_estate);
   v_tier     := public.inventory_disclosure_tier(p_estate, v_uid);
+
+  -- ★ THE ROLE THE INVENTORY WAS GRANTED UNDER (0071) — what each asset's sharing level is weighed
+  --   against. Read only once `inventory_disclosure_tier` has already resolved this viewer's active,
+  --   released, within-ceiling grant; the unique index allows one active grant per (estate, grantee,
+  --   category), so this is that same row. It stays NULL for the owner and for a viewer with no tier,
+  --   and `document_grantable(NULL, …)` is never true: an unknown role sees no asset.
+  if not v_is_owner and v_tier <> 'hidden' then
+    select g.grantee_role into v_inv_role
+      from public.access_grants g
+     where g.estate_id = p_estate
+       and g.grantee_user_id = v_uid
+       and g.category = 'estate_inventory'
+       and g.status = 'active'
+     limit 1;
+  end if;
 
   -- ── connector tiers, resolved for THIS estate only ─────────────────────────────────────────────
   if v_is_owner then
@@ -2705,7 +2730,9 @@ begin
     || case when v_conn   is null then '{}'::jsonb else jsonb_build_object('connected_institutions', v_conn) end;
   end if;
 
-  -- ── inventory categories (UNCHANGED from 0049) ─────────────────────────────────────────────────
+  -- ── inventory categories ───────────────────────────────────────────────────────────────────────
+  -- ★ THE SHARING-LEVEL FILTER RUNS BEFORE THE GROUPING (0071), so an ineligible asset is in no count
+  --   and no sum, and a category made only of such assets produces no group.
   select coalesce(jsonb_agg(x order by x->>'sort_order'), '[]'::jsonb) into v_categories
   from (
     select jsonb_build_object(
@@ -2723,11 +2750,12 @@ begin
       from public.estate_assets a
       join public.estate_asset_category c on c.value = a.category
      where a.estate_id = p_estate
+       and (v_is_owner or coalesce(public.document_grantable(v_inv_role, a.sensitivity), false))
        and a.archived_at is null
      group by a.category, c.display_name, c.sort_order
   ) s;
 
-  -- ── inventory items (UNCHANGED from 0049) ──────────────────────────────────────────────────────
+  -- ── inventory items — the same sharing-level filter as the categories above (0071) ─────────────
   if v_tier in ('limited_detail','full_detail') then
     select coalesce(jsonb_agg(jsonb_build_object(
              'id',            a.id,
@@ -2745,6 +2773,7 @@ begin
            ) order by a.created_at desc), '[]'::jsonb) into v_items
       from public.estate_assets a
      where a.estate_id = p_estate
+       and (v_is_owner or coalesce(public.document_grantable(v_inv_role, a.sensitivity), false))
        and a.archived_at is null;
   else
     v_items := '[]'::jsonb;

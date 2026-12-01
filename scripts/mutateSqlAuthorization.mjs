@@ -2768,6 +2768,40 @@ const MUTATIONS = Object.freeze([
     from: '    using ((select public.aal2_is_current()))\n    with check ((select public.aal2_is_current()));',
     to: "    using (coalesce(auth.jwt() ->> 'aal','aal1') = 'aal2')\n    with check (coalesce(auth.jwt() ->> 'aal','aal1') = 'aal2');",
   },
+
+  /**
+   * ═══ 0071 · INVENTORY SHARING LEVEL ═══════════════════════════════════════════
+   *
+   * The first restores THE DEFECT THAT WAS FOUND: every non-archived asset grouped and summed for a
+   * non-owner whatever its sharing level. If it survives, the suite is not testing the fix.
+   */
+  {
+    id: 'sealed-asset-rejoins-category-aggregates',
+    why: 'THE ORIGINAL DEFECT, RESTORED. The category read stops weighing an asset\'s sharing level, '
+      + 'so a Sealed collectible is a second category for a beneficiary and a Sealed account moves '
+      + 'the count 1 → 2 and the bracket $0–10k → $10k–50k. Sections 2, 3 and 5 must fail.',
+    file: 'db/functions/estate_discovery_rpcs.sql',
+    from: '       and (v_is_owner or coalesce(public.document_grantable(v_inv_role, a.sensitivity), false))\n       and a.archived_at is null\n     group by a.category',
+    to: '       and (v_is_owner or true)\n       and a.archived_at is null\n     group by a.category',
+  },
+  {
+    id: 'sealed-asset-rejoins-item-rows',
+    why: 'The filter is kept on the aggregate and dropped from the item rows — the half-fix. A '
+      + 'professional at full_detail is handed the Sealed account\'s row, label and exact value while '
+      + 'the category beside it still counts one. Section 4 must fail.',
+    file: 'db/functions/estate_discovery_rpcs.sql',
+    from: '       and (v_is_owner or coalesce(public.document_grantable(v_inv_role, a.sensitivity), false))\n       and a.archived_at is null;\n  else',
+    to: '       and (v_is_owner or true)\n       and a.archived_at is null;\n  else',
+  },
+  {
+    id: 'inventory-ceiling-weighed-against-the-wrong-role',
+    why: 'The asset ceiling is role-relative: Restricted reaches a professional delegate and never a '
+      + 'beneficiary. Weighing every viewer as a professional hands a beneficiary the Restricted '
+      + 'home\'s category and bracket. Section 3 must fail.',
+    file: 'db/functions/estate_discovery_rpcs.sql',
+    from: '    select g.grantee_role into v_inv_role',
+    to: "    select 'professional_delegate' into v_inv_role",
+  },
 ]);
 
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
