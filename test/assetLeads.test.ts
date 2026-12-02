@@ -17,7 +17,7 @@ const CALLABLE = [
   "assign_asset_lead", "attach_asset_lead_evidence", "detach_asset_lead_evidence", "dismiss_asset_lead", "list_asset_lead_assignees", "list_asset_leads",
   "start_asset_lead_investigation", "start_asset_recovery", "submit_asset_lead", "verify_asset_lead",
 ];
-const INTERNAL = ["asset_lead_for_action", "asset_lead_person_name", "asset_lead_relation", "asset_lead_role", "asset_leads_open", "asset_leads_take_lock"];
+const INTERNAL = ["asset_lead_can_review_document", "asset_lead_document_disclosed", "asset_lead_for_action", "asset_lead_person_name", "asset_lead_relation", "asset_lead_role", "asset_leads_open", "asset_leads_take_lock"];
 
 describe("source of truth", () => {
   it("db/functions/asset_leads.sql is the migration's own text below its prerequisite guard", () => {
@@ -29,7 +29,7 @@ describe("source of truth", () => {
     expect(mirror.slice(mirror.indexOf(marker))).toBe(body);
   });
 
-  it("the migration creates exactly the sixteen routines the runbook names, ten callable and six internal", () => {
+  it("the migration creates exactly the eighteen routines the runbook names, ten callable and eight internal", () => {
     const created = [...migration.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1]).sort();
     expect(created).toEqual([...CALLABLE, ...INTERNAL].sort());
     for (const block of ["preflight-0073", "postcheck-0073"]) {
@@ -107,7 +107,7 @@ describe("the rule, as written", () => {
     const answer = v.indexOf("if (a.o_lead).status = 'verified' then");
     expect(answer).toBeGreaterThan(-1);
     expect(v.slice(answer, answer + 120)).toMatch(/return \(a\.o_lead\)\.verified_asset_id;/);
-    for (const later of ["evidence_required", "label_required", "insert into public.estate_assets", "write_audit"]) {
+    for (const later of ["evidence_required", "evidence_not_reviewable", "file_view_take_locks", "label_required", "insert into public.estate_assets", "write_audit"]) {
       expect(v.indexOf(later), later).toBeGreaterThan(answer);
     }
   });
@@ -131,10 +131,44 @@ describe("the rule, as written", () => {
       expect(list.indexOf(key, 0) === list.lastIndexOf(key), `${key} appears once`).toBe(true);
     }
     const workBranch = list.indexOf("|| case when r.relation in ('executor', 'assigned_professional') then");
-    for (const key of ["'submitter_role'", "'assigned'", "'evidence_count'", "'evidence'"]) {
+    expect(list).not.toMatch(/evidence_count|count\(\*\)/); // no count of attachments, anywhere in the list
+    for (const key of ["'submitter_role'", "'assigned'", "'evidence'", "'reviewable'"]) {
       expect(list.indexOf(key), key).toBeGreaterThan(workBranch);
       expect(list.indexOf(key), key).toBeLessThan(execBranch);
     }
+  });
+
+  it("★ executor capacity needs the canonical predicate AND an active designation of type executor", () => {
+    const role = body("asset_lead_role");
+    expect(role.replace(/\s+/g, " ")).toContain("if public.is_estate_executor(p_estate, p_user) and exists (select 1 from public.estate_designations d where d.estate_id = p_estate and d.user_id = p_user and d.designation_type = 'executor' and d.status = 'active') then return 'executor'; end if;");
+    expect(role).not.toMatch(/trustee/);
+  });
+
+  it("★ the review check is pure: it asks 0072's resolver and never the routine that records an open", () => {
+    const review = body("asset_lead_can_review_document");
+    expect(review).toMatch(/public\.file_open_resolve\(p_user, d\.id\)/);
+    expect(review).toMatch(/d\.estate_id = p_estate/);
+    expect(review).not.toMatch(/can_access_document/); // a details grant is not review
+    for (const fn of [...CALLABLE, ...INTERNAL]) {
+      expect(body(fn), fn).not.toMatch(/authorize_document_file_open|release_document_file_open|document_file_open_attempts/);
+    }
+    for (const fn of ["asset_lead_can_review_document", "asset_lead_document_disclosed"]) {
+      expect(body(fn), fn).not.toMatch(/\b(insert|update|delete)\b|write_audit/);
+    }
+  });
+
+  it("★ confirmation links exactly the selected documents, after checking each is attached and reviewable under 0072's lock", () => {
+    const v = body("verify_asset_lead").replace(/\s+/g, " ");
+    expect(v).toContain("perform public.file_view_take_locks(v_estate); if exists ( select 1 from unnest(v_selected) as sel(doc_id) where not exists (select 1 from public.asset_lead_evidence e where e.lead_id = p_lead_id and e.doc_id = sel.doc_id) or not public.asset_lead_can_review_document(sel.doc_id, v_estate, v_uid)) then raise exception 'evidence_not_reviewable' using errcode = 'P0001'; end if;");
+    expect(v).toContain("insert into public.estate_asset_documents (asset_id, doc_id, linked_by) select v_asset, sel.doc_id, v_uid from unnest(v_selected) as sel(doc_id);");
+    expect((v.match(/insert into public\.estate_asset_documents/g) ?? []).length).toBe(1);
+  });
+
+  it("listing, attaching and detaching all ask the one disclosure predicate", () => {
+    for (const fn of ["list_asset_leads", "attach_asset_lead_evidence", "detach_asset_lead_evidence"]) {
+      expect(body(fn), fn).toMatch(/public\.asset_lead_document_disclosed\(/);
+    }
+    expect(body("detach_asset_lead_evidence").replace(/\s+/g, " ")).toMatch(/if not public\.asset_lead_document_disclosed\(p_doc_id, \(a\.o_lead\)\.estate_id\) then return 'not_attached'; end if; delete from public\.asset_lead_evidence/);
   });
 
   it("no routine returns or audits who submitted a lead by id", () => {

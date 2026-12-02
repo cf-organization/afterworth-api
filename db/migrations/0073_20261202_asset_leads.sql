@@ -20,9 +20,16 @@
 --     person who submitted a lead sees their own submission and its status — no evidence, no
 --     assignment, no asset, no recovery. Anyone else, the estate's owner included, gets the same
 --     refusal as for an estate that does not exist.
---   · ASSIGNMENT GRANTS THE LEAD AND NOTHING IN THE VAULT. An evidence document is listed only for a
---     viewer who may ALREADY see that document; everyone working the lead is told how many there are.
+--   · ASSIGNMENT GRANTS THE LEAD AND NOTHING IN THE VAULT. An attachment is listed only for a viewer
+--     the Vault already discloses that document to; nobody is told how many others there are.
 --     Reassigning or unassigning ends the former professional's access to the lead at once.
+--   · CONFIRMATION RESTS ON EVIDENCE THE EXECUTOR CAN ACTUALLY READ. The executor names the documents
+--     the confirmation relies on; each must be attached to the lead and be one whose FILE the
+--     executor may open at that moment. Seeing a title is not review. Only the named documents are
+--     linked to the asset.
+--   · EXECUTOR MEANS EXECUTOR. Capacity here needs an active designation of type 'executor'. A
+--     trustee designation alone confers nothing in this module: no product decision says a trustee
+--     may confirm an asset or start a recovery, so that door is closed until one does.
 --   · A NAME IS A DISPLAY NAME OR NOTHING. Never an address, never a user id standing in for one.
 --   · WHEN. Leads are open only once the estate is released after verified death. That is asked of
 --     the canonical predicate, never by comparing the lifecycle word here.
@@ -35,7 +42,7 @@
 --   `estate_assets`; `asset_id` in the list is an opaque reference.
 --
 -- ★ MUTATION SURFACE. Three tables, none with client access (asset_leads, asset_lead_evidence,
---   asset_recoveries). Sixteen routines: ten callable by a signed-in person, six internal. No
+--   asset_recoveries). Eighteen routines: ten callable by a signed-in person, eight internal. No
 --   existing routine, policy, grant, trigger or row is changed. `verify_asset_lead` INSERTS into
 --   `estate_assets` and `estate_asset_documents`; nothing else writes outside the three tables.
 --
@@ -43,7 +50,9 @@
 --   lead's row lock, in that order, under READ COMMITTED only. Two verifications, two recoveries, or a
 --   verification racing a dismissal are therefore serialized, and the second sees the first's result.
 --
--- ★ INDEPENDENT OF 0070 AND 0072. Neither reads nor changes anything they add.
+-- ★ NEEDS 0072, INDEPENDENT OF 0070. "May this person open this file" is asked of 0072's own resolver
+--   (`file_open_resolve`), and a confirmation takes 0072's per-estate lock so that a grant withdrawn
+--   at the same moment is ordered against it. Nothing 0072 adds is changed.
 -- ════════════════════════════════════════════════════════════════════════════════════════════════
 
 do $guard$
@@ -51,7 +60,8 @@ declare v_missing text;
 begin
   select string_agg(need.fn, ', ' order by need.fn) into v_missing
     from (values ('release_condition_satisfied'), ('estate_lifecycle_state'), ('is_estate_executor'),
-                 ('can_access_document'), ('write_audit'), ('safe_inviter_display_name')) as need(fn)
+                 ('can_access_document'), ('write_audit'), ('safe_inviter_display_name'),
+                 ('file_open_resolve'), ('file_view_take_locks')) as need(fn)
    where not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
                       where n.nspname = 'public' and p.proname = need.fn);
   if v_missing is not null then
@@ -61,7 +71,7 @@ begin
   select string_agg(need.t, ', ' order by need.t) into v_missing
     from (values ('estates'), ('estate_memberships'), ('estate_designations'), ('estate_assets'),
                  ('estate_asset_documents'), ('estate_asset_subtype'), ('documents'), ('audit_logs'),
-                 ('profiles')) as need(t)
+                 ('profiles'), ('document_file_view_approvals')) as need(t)
    where to_regclass('public.' || need.t) is null;
   if v_missing is not null then
     raise exception '0073_prerequisite_missing: table(s) % must exist before 0073. Nothing has been changed.', v_missing
@@ -185,9 +195,11 @@ $function$;
 revoke execute on function public.asset_leads_open(uuid) from public, anon, authenticated, service_role;
 
 -- ── asset_lead_role(estate, person) → text ──────────────────────────────────────────────  [INTERNAL]
--- The capacity a person has toward an estate's leads, or NULL for none. The executor (or trustee)
--- comes first; then an APPROVED professional or beneficiary membership. The estate's owner has no
--- capacity here: an owner's own membership role is neither of the two, and ownership is never asked.
+-- The capacity a person has toward an estate's leads, or NULL for none. The EXECUTOR comes first: the
+-- canonical fiduciary predicate AND an active designation of type 'executor' — a trustee designation
+-- alone is not enough here. Then an APPROVED professional or beneficiary membership (which a trustee
+-- may also hold, and which gives exactly its own capacity). The estate's owner has no capacity here:
+-- an owner's own membership role is neither of the two, and ownership is never asked.
 create or replace function public.asset_lead_role(p_estate uuid, p_user uuid)
  returns text
  language plpgsql
@@ -198,7 +210,12 @@ as $function$
 declare v_role text;
 begin
   if p_estate is null or p_user is null then return null; end if;
-  if public.is_estate_executor(p_estate, p_user) then return 'executor'; end if;
+  if public.is_estate_executor(p_estate, p_user)
+     and exists (select 1 from public.estate_designations d
+                  where d.estate_id = p_estate and d.user_id = p_user
+                    and d.designation_type = 'executor' and d.status = 'active') then
+    return 'executor';
+  end if;
   select m.role into v_role
     from public.estate_memberships m
    where m.estate_id = p_estate and m.user_id = p_user and m.status = 'approved'
@@ -244,6 +261,50 @@ as $function$
   select public.safe_inviter_display_name(p.full_name) from public.profiles p where p.id = p_user;
 $function$;
 revoke execute on function public.asset_lead_person_name(uuid) from public, anon, authenticated, service_role;
+
+-- ── asset_lead_document_disclosed(document, estate) → boolean ───────────────────────────  [INTERNAL]
+-- "Does the Vault already disclose this document to the CALLER?" — the document belongs to the estate
+-- and either the canonical document rule admits the caller, or the caller uploaded it themselves.
+-- Nothing about a lead's attachments is shown, changed or acknowledged for a document that fails this.
+create or replace function public.asset_lead_document_disclosed(p_doc uuid, p_estate uuid)
+ returns boolean
+ language sql
+ security definer
+ volatile
+ set search_path to 'public'
+as $function$
+  select exists (
+    select 1 from public.documents d
+     where d.id = p_doc and d.estate_id = p_estate
+       and (public.can_access_document(d.id) or d.owner_id = auth.uid()));
+$function$;
+revoke execute on function public.asset_lead_document_disclosed(uuid, uuid) from public, anon, authenticated, service_role;
+
+-- ── asset_lead_can_review_document(document, estate, person) → boolean ──────────────────  [INTERNAL]
+-- "Can this person actually READ THE FILE, under the permissions that already exist?" A title or a
+-- details grant is NOT review. True only when the document belongs to the estate AND one of:
+--   · 0072's own resolver would let them open it (`file_open_resolve`: a live file-view approval on an
+--     eligible full-detail grant for the document's current file — or the owner);
+--   · it is their OWN upload in the estate's claim-evidence folder and they are a fiduciary of the
+--     estate — exactly the files the storage read policy already serves them.
+-- ★ A PURE CHECK. It records no open attempt, writes no audit event and consumes nothing: it calls the
+--   resolver, never `authorize_document_file_open`.
+create or replace function public.asset_lead_can_review_document(p_doc uuid, p_estate uuid, p_user uuid)
+ returns boolean
+ language sql
+ security definer
+ volatile
+ set search_path to 'public'
+as $function$
+  select exists (
+    select 1 from public.documents d
+     where d.id = p_doc and d.estate_id = p_estate and p_user is not null
+       and (exists (select 1 from public.file_open_resolve(p_user, d.id))
+            or (d.owner_id = p_user
+                and position('estates/' || d.estate_id::text || '/claim-evidence/' in coalesce(d.storage_path, '')) = 1
+                and public.is_estate_executor(d.estate_id, p_user))));
+$function$;
+revoke execute on function public.asset_lead_can_review_document(uuid, uuid, uuid) from public, anon, authenticated, service_role;
 
 -- ── submit_asset_lead(estate, summary, institution hint) → uuid ─────────────────────────────────
 create or replace function public.submit_asset_lead(
@@ -317,9 +378,10 @@ grant  execute on function public.submit_asset_lead(uuid, text, text) to authent
 --   when they have none) and, when a lead is assigned, the professional's id and display name
 --   (`assignee`). The assigned professional is given the capacity it was reported in and no name key at
 --   all. An address or a reporter's user id never leaves this function.
--- ★ AN EVIDENCE DOCUMENT IS LISTED ONLY FOR A VIEWER WHO MAY ALREADY SEE IT (the canonical document
---   rule, or their own upload). `evidence_count` says how many there are in all. Being assigned a lead
---   grants nothing in the Vault.
+-- ★ AN ATTACHMENT IS LISTED ONLY FOR A VIEWER THE VAULT ALREADY DISCLOSES IT TO, with its title and
+--   whether that viewer can actually read the file (`reviewable`). There is NO count: the number of
+--   attachments a viewer cannot see is not theirs to know. Being assigned a lead grants nothing in the
+--   Vault.
 create or replace function public.list_asset_leads(p_estate_id uuid)
  returns jsonb
  language plpgsql
@@ -348,14 +410,15 @@ begin
                   jsonb_build_object(
                     'submitter_role', l.submitter_role,
                     'assigned', l.assigned_professional_id is not null,
-                    'evidence_count', (select count(*) from public.asset_lead_evidence e where e.lead_id = l.id),
                     'evidence', coalesce((
-                       select jsonb_agg(jsonb_build_object('doc_id', e.doc_id, 'title', d.title)
+                       select jsonb_agg(jsonb_build_object(
+                                'doc_id', e.doc_id, 'title', d.title,
+                                'reviewable', public.asset_lead_can_review_document(e.doc_id, l.estate_id, v_uid))
                               order by e.attached_at, e.doc_id)
                          from public.asset_lead_evidence e
                          join public.documents d on d.id = e.doc_id
                         where e.lead_id = l.id
-                          and (public.can_access_document(d.id) or d.owner_id = v_uid)), '[]'::jsonb))
+                          and public.asset_lead_document_disclosed(e.doc_id, l.estate_id)), '[]'::jsonb))
                 else '{}'::jsonb end
              || case when r.relation = 'executor' then
                   jsonb_build_object(
@@ -522,10 +585,10 @@ revoke execute on function public.assign_asset_lead(uuid, uuid) from public, ano
 grant  execute on function public.assign_asset_lead(uuid, uuid) to authenticated;
 
 -- ── attach_asset_lead_evidence(lead, document) → text ───────────────────────────────────────────
--- ★ THE DOCUMENT RULE. The document must belong to the lead's estate AND be one the caller may see
---   right now: the canonical `can_access_document` answer, or a document the caller uploaded
---   themselves (which is how a fiduciary's own claim evidence is held). A document that fails either
---   test, or does not exist, is the same `document_not_available`.
+-- ★ THE DOCUMENT RULE. The document must belong to the lead's estate AND be one the Vault already
+--   discloses to the caller (`asset_lead_document_disclosed`). A document that fails either test, or
+--   does not exist, is the same `document_not_available`. Attaching does not require being able to
+--   read the file; CONFIRMING on it does.
 create or replace function public.attach_asset_lead_evidence(p_lead_id uuid, p_doc_id uuid)
  returns text
  language plpgsql
@@ -538,10 +601,7 @@ declare
   v_n   int;
 begin
   a := public.asset_lead_for_action(p_lead_id, array['executor', 'assigned_professional'], array['investigating']);
-  if not exists (
-       select 1 from public.documents d
-        where d.id = p_doc_id and d.estate_id = (a.o_lead).estate_id
-          and (public.can_access_document(d.id) or d.owner_id = v_uid)) then
+  if not public.asset_lead_document_disclosed(p_doc_id, (a.o_lead).estate_id) then
     raise exception 'document_not_available' using errcode = 'P0001';
   end if;
   if exists (select 1 from public.asset_lead_evidence e where e.lead_id = p_lead_id and e.doc_id = p_doc_id) then
@@ -573,6 +633,11 @@ declare
   v_n int;
 begin
   a := public.asset_lead_for_action(p_lead_id, array['executor', 'assigned_professional'], array['investigating']);
+  -- An attachment the Vault does not disclose to the caller does not exist for them: the same answer
+  -- as for a document that was never attached, and nothing changes.
+  if not public.asset_lead_document_disclosed(p_doc_id, (a.o_lead).estate_id) then
+    return 'not_attached';
+  end if;
   delete from public.asset_lead_evidence e where e.lead_id = p_lead_id and e.doc_id = p_doc_id;
   get diagnostics v_n = row_count;
   if v_n = 0 then return 'not_attached'; end if;
@@ -585,7 +650,7 @@ $function$;
 revoke execute on function public.detach_asset_lead_evidence(uuid, uuid) from public, anon, service_role;
 grant  execute on function public.detach_asset_lead_evidence(uuid, uuid) to authenticated;
 
--- ── verify_asset_lead(lead, category, subtype, label, institution, value, currency) → uuid ──────
+-- ── verify_asset_lead(lead, category, subtype, label, evidence ids, institution, value, currency) → uuid
 -- ★ THE ONLY PLACE A LEAD BECOMES AN ASSET, and the only writer of `estate_assets` that is not the
 --   owner. One transaction, under the estate lock and the lead's row lock: the asset row, its
 --   evidence links, and the lead's `verified` mark with the asset's id.
@@ -598,11 +663,19 @@ grant  execute on function public.detach_asset_lead_evidence(uuid, uuid) to auth
 --   exactly as there; a category that is supplied and disagrees with the catalog is refused rather
 --   than ignored.
 -- ★ THE NEW ASSET IS SEALED. It is created at the most protective sharing level, like every asset.
+-- ★ THE EVIDENCE IS NAMED, NOT ASSUMED. The executor passes the documents this confirmation relies on.
+--   Each must be attached to THIS lead and be one whose file the executor may read at that moment
+--   (`asset_lead_can_review_document`), asked under 0072's estate lock so a grant withdrawn at the same
+--   instant is ordered before or after — never half-seen. One answer, `evidence_not_reviewable`, covers
+--   not attached, not readable, another estate's and nonexistent. ONLY the named documents are linked
+--   to the asset.
+-- ★ AN UNKNOWN VALUE STAYS UNKNOWN. A null value is stored as null; zero is stored as zero.
 create or replace function public.verify_asset_lead(
   p_lead_id                 uuid,
   p_category                text,
   p_subtype                 text,
   p_label                   text,
+  p_evidence_doc_ids        uuid[],
   p_institution_name        text   default null,
   p_approximate_value_cents bigint default null,
   p_currency                text   default 'USD'
@@ -619,6 +692,7 @@ declare
   v_cur      text;
   v_asset    uuid;
   v_estate   uuid;
+  v_selected uuid[];
 begin
   a := public.asset_lead_for_action(p_lead_id, array['executor'], array['investigating', 'verified']);
   v_estate := (a.o_lead).estate_id;
@@ -626,8 +700,19 @@ begin
     return (a.o_lead).verified_asset_id;
   end if;
 
-  if not exists (select 1 from public.asset_lead_evidence e where e.lead_id = p_lead_id) then
+  select coalesce(array_agg(distinct x), '{}'::uuid[]) into v_selected
+    from unnest(coalesce(p_evidence_doc_ids, '{}'::uuid[])) as x where x is not null;
+  if cardinality(v_selected) = 0 then
     raise exception 'evidence_required' using errcode = 'P0001';
+  end if;
+  -- Ordered against any change to who may open a file in this estate (0072's own lock).
+  perform public.file_view_take_locks(v_estate);
+  if exists (
+       select 1 from unnest(v_selected) as sel(doc_id)
+        where not exists (select 1 from public.asset_lead_evidence e
+                           where e.lead_id = p_lead_id and e.doc_id = sel.doc_id)
+           or not public.asset_lead_can_review_document(sel.doc_id, v_estate, v_uid)) then
+    raise exception 'evidence_not_reviewable' using errcode = 'P0001';
   end if;
 
   if p_label is null or length(btrim(p_label)) = 0 then
@@ -670,7 +755,7 @@ begin
   ) returning id into v_asset;
 
   insert into public.estate_asset_documents (asset_id, doc_id, linked_by)
-  select v_asset, e.doc_id, v_uid from public.asset_lead_evidence e where e.lead_id = p_lead_id;
+  select v_asset, sel.doc_id, v_uid from unnest(v_selected) as sel(doc_id);
 
   update public.asset_leads
      set status = 'verified', verified_by = v_uid, verified_at = now(), verified_asset_id = v_asset,
@@ -682,12 +767,12 @@ begin
     jsonb_build_object('category', v_category, 'subtype', p_subtype, 'sensitivity', 'sealed',
                        'via', 'verify_asset_lead', 'lead_id', p_lead_id));
   perform public.write_audit('asset_lead.verified', 'asset_leads', p_lead_id, v_estate,
-    jsonb_build_object('asset_id', v_asset));
+    jsonb_build_object('asset_id', v_asset, 'evidence_documents', cardinality(v_selected)));
   return v_asset;
 end;
 $function$;
-revoke execute on function public.verify_asset_lead(uuid, text, text, text, text, bigint, text) from public, anon, service_role;
-grant  execute on function public.verify_asset_lead(uuid, text, text, text, text, bigint, text) to authenticated;
+revoke execute on function public.verify_asset_lead(uuid, text, text, text, uuid[], text, bigint, text) from public, anon, service_role;
+grant  execute on function public.verify_asset_lead(uuid, text, text, text, uuid[], text, bigint, text) to authenticated;
 
 -- ── dismiss_asset_lead(lead) → text ─────────────────────────────────────────────────────────────
 create or replace function public.dismiss_asset_lead(p_lead_id uuid)
