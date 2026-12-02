@@ -6,9 +6,10 @@
  * the bytes it is about to send are the bytes the owner approved.
  *
  * ── opening ──────────────────────────────────────────────────────────────────────────────────────
- *   authorize (records the ATTEMPT) → bounded read → hash THAT buffer → release (the last look: the
- *   same live approval the attempt was authorized under, the same version, and — for a grantee — a
- *   digest equal to the approval's; records the RELEASE) → send THAT SAME buffer.
+ *   authorize AS THE CALLER (records the ATTEMPT, returns its id) → bounded read → hash THAT buffer →
+ *   release ON THE SERVER CONNECTION, naming the attempt (the last look: the same live approval the
+ *   attempt was authorized under, the same version, and — for a grantee — a digest equal to the
+ *   approval's; records the RELEASE) → send THAT SAME buffer.
  *   No link is issued, nothing is cached, and no range is served.
  *
  *   Zero bytes are sent when: the caller is refused, the object is missing, too large or cannot be
@@ -20,10 +21,21 @@
  *     release routine, which ends the approval and audits the finding when it differs.
  *
  * ── allowing ─────────────────────────────────────────────────────────────────────────────────────
- *   The owner's confirmation names an estate, a document, a person, a grant and a file version. The
- *   approval-read routine checks ownership and all five BEFORE any stored byte is read, and records
- *   that read as its own event. The object is then read once (bounded), hashed, and the Allow routine
- *   is given the same five identities plus the digest; it asks everything again under the estate lock.
+ *   TWO STEPS, AND THE BYTES ARE ESTABLISHED IN THE FIRST — before the owner is shown any dialog.
+ *   prepare: the owner's session opens a confirmation for an estate, a document, a person, a grant and
+ *            a file version (ownership and all five checked first); the object is read once (bounded)
+ *            and hashed; the digest is attested onto the confirmation; the owner is handed its opaque
+ *            reference. That reference is what the dialog carries.
+ *   allow  : the owner's session presents the reference (theirs, attested, unused, unexpired, and
+ *            everything it names still true); the object is read AGAIN and hashed; the completing
+ *            routine compares that digest with the attested one under the estate lock. Changed bytes
+ *            are refused even when the path, the version and the five identities are unchanged.
+ *
+ * ── who may attest ───────────────────────────────────────────────────────────────────────────────
+ *   A digest, a content mismatch and a release are stated ONLY through `serviceRpc` — routines a
+ *   signed-in client has no privilege to execute. That connection is not itself authorization: each
+ *   of those routines acts on a row the person's OWN session created (`rpc`, their JWT) and asks
+ *   again whether that person is entitled. Every decision about WHO therefore still starts with `rpc`.
  *
  * ── bounded reads ────────────────────────────────────────────────────────────────────────────────
  *   Both reads go through `readBounded`: refused before the first byte when storage's own metadata, or
@@ -37,6 +49,12 @@
 export interface RpcError { code?: string; message?: string }
 export interface RpcAnswer { data: unknown; error: RpcError | null }
 
+/** The only routines `serviceRpc` may call. A closed list: the server connection states facts, nothing else. */
+export const ATTESTING_ROUTINES = [
+  "attest_document_file_view_confirmation", "complete_document_file_view_allow", "release_document_file_open",
+] as const;
+export type AttestingRoutine = (typeof ATTESTING_ROUTINES)[number];
+
 export interface StoredObjectStream {
   /** The length the storage response declares, when it declares one. */
   declaredLength: number | null;
@@ -46,6 +64,12 @@ export interface StoredObjectStream {
 export interface FileViewingDeps {
   /** Calls a routine AS THE SIGNED-IN CALLER (their JWT). Never the service role. */
   rpc: (fn: string, args: Record<string, unknown>) => Promise<RpcAnswer>;
+  /**
+   * Calls one of the three ATTESTING routines on the API's server connection: the digest of bytes
+   * this process read, and the release of a buffer it holds. Never a decision about who the caller is
+   * — the routine reads that from a row the caller's own session created.
+   */
+  serviceRpc: (fn: AttestingRoutine, args: Record<string, unknown>) => Promise<RpcAnswer>;
   /**
    * Opens ONE stored object as a stream. The only use of elevated access; called only after a gate.
    * Must stop the transfer when `signal` aborts. `null` = no such object / not readable.
@@ -170,6 +194,10 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
   }
   const approved = typeof row.content_sha256 === "string" ? row.content_sha256 : "";
   const approvalId = typeof row.approval_id === "string" && row.approval_id.length > 0 ? row.approval_id : null;
+  // The attempt this caller's own session was just authorized for. Without one there is nothing the
+  // release could be asked about — an answer from an older routine set is not served on trust.
+  const attemptId = typeof row.attempt_id === "string" && row.attempt_id.length > 0 ? row.attempt_id : null;
+  if (attemptId === null) return fileNotAvailable();
   // A grantee's open is bound to ONE approval and its bytes. Neither, no read — never "serve and hope".
   if (opener === "grantee" && (!DIGEST_RE.test(approved) || approvalId === null)) return fileNotAvailable();
   if (opener === "owner" && approvalId !== null) return fileNotAvailable();
@@ -187,12 +215,12 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
   if (!DIGEST_RE.test(actual)) return fileNotAvailable();
   if (opener === "grantee" && actual !== approved) log("open_file: stored bytes differ from the approved digest");
 
-  // 4 · the last look, immediately before the buffer is released: the SAME live approval, the same
-  //     version, the same digest. The routine — not this function — decides, records the release, and
-  //     on a content mismatch ends the approval and audits it. Anything but an explicit yes is a no.
-  const release = await deps.rpc("release_document_file_open", {
-    p_document_id: documentId, p_file_version: version, p_approval_id: approvalId, p_content_sha256: actual,
-  });
+  // 4 · the last look, immediately before the buffer is released, stated on the server connection
+  //     (a signed-in client cannot record a release): THIS attempt, and the digest of THIS buffer. The
+  //     routine reads who asked from the attempt and decides again — the SAME live approval, the same
+  //     version, the same digest — records the release, and on a content mismatch ends the approval
+  //     and audits it. Anything but an explicit yes is a no.
+  const release = await deps.serviceRpc("release_document_file_open", { p_attempt_id: attemptId, p_content_sha256: actual });
   if (release.error || release.data !== true) return fileNotAvailable();
   // Belt and braces: the routine said yes to a grantee only if the digests were equal. Never send on
   // a yes that contradicts what was computed here.
@@ -241,53 +269,95 @@ export async function readFileViewState(deps: FileViewingDeps, documentId: strin
   return { estateId, documentId, fileVersion, grants };
 }
 
-/** Exactly what the owner's confirmation was shown for. All five are required; none is inferred. */
-export interface AllowInput { estateId: string; documentId: string; granteeUserId: string; grantId: string; fileVersion: number }
+/** Exactly what the owner's confirmation is to be shown for. All five are required; none is inferred. */
+export interface PrepareInput { estateId: string; documentId: string; granteeUserId: string; grantId: string; fileVersion: number }
+
+const KNOWN_REFUSALS = ["file_view_binding_changed", "file_view_file_changed", "file_view_not_eligible", "file_view_confirmation_invalid"];
 
 const allowRefusal = (error: RpcError, log: (m: string) => void, where: string): Response => {
   const message = error.message ?? "";
   if (error.code === "42501") return json(403, { error: "forbidden" });
   if (error.code === "P0001") {
-    for (const known of ["file_view_binding_changed", "file_view_file_changed", "file_view_not_eligible"]) {
+    for (const known of KNOWN_REFUSALS) {
       if (message.includes(known)) return json(409, { error: known });
     }
     return json(400, { error: "invalid_request" });
   }
-  log(`allow_file_view: ${where} failed (${error.code ?? "no code"})`);
+  log(`file view: ${where} failed (${error.code ?? "no code"})`);
   return json(502, { error: "upstream_error" });
 };
 
-export async function allowDocumentFileView(deps: FileViewingDeps, input: AllowInput): Promise<Response> {
+/** One bounded read of the object a gate just authorized, and the SHA-256 of exactly those bytes. */
+async function digestOf(deps: FileViewingDeps, row: Record<string, unknown>, log: (m: string) => void, where: string): Promise<string | null> {
+  if (typeof row.storage_path !== "string" || row.storage_path.length === 0) return null;
+  const read = await readBounded(deps, row.storage_path, row.stored_size_bytes, ceilingOf(row));
+  if (!read.ok) {
+    log(`file view: stored object not read for ${where} (${read.why})`);
+    return null;
+  }
+  const digest = await deps.sha256Hex(read.bytes);
+  return DIGEST_RE.test(digest) ? digest : null;
+}
+
+/**
+ * BEFORE THE DIALOG. Opens a confirmation as the owner, reads the file, attests its digest, and
+ * returns the opaque reference the dialog will carry. Nothing is approved here.
+ */
+export async function prepareDocumentFileView(deps: FileViewingDeps, input: PrepareInput): Promise<Response> {
   const log = deps.log ?? (() => undefined);
-  const binding = {
+
+  // THE GATE FIRST, AS THE CALLER: ownership, the five-part binding, eligibility and the version.
+  // Nothing is read from storage for a caller or a confirmation this refuses.
+  const gate = await deps.rpc("begin_document_file_view_confirmation", {
     p_estate_id: input.estateId, p_document_id: input.documentId, p_grantee_user_id: input.granteeUserId,
     p_grant_id: input.grantId, p_file_version: input.fileVersion,
-  };
-
-  // THE GATE FIRST: ownership, the five-part binding, eligibility and the version. Nothing is read from
-  // storage for a caller or a confirmation this refuses. It records the approval read as its own event.
-  const gate = await deps.rpc("authorize_document_file_approval_read", binding);
-  if (gate.error) return allowRefusal(gate.error, log, "approval read");
+  });
+  if (gate.error) return allowRefusal(gate.error, log, "confirmation");
   const row = firstRow(gate.data);
   if (!row) return json(502, { error: "upstream_unexpected_shape" });
   if (row.already_allowed === true) return json(200, { result: "already_allowed", fileVersion: input.fileVersion });
+  const ref = typeof row.confirmation_id === "string" ? row.confirmation_id : "";
+  const expiresAt = typeof row.expires_at === "string" ? row.expires_at : "";
+  if (row.already_allowed !== false || ref.length === 0 || expiresAt.length === 0
+      || typeof row.storage_path !== "string" || row.storage_path.length === 0) {
+    return json(502, { error: "upstream_unexpected_shape" });
+  }
+
+  const digest = await digestOf(deps, row, log, "a confirmation");
+  if (digest === null) return json(502, { error: "storage_error" });
+
+  // The digest is stated on the server connection; the routine re-checks the requester and the binding.
+  const attested = await deps.serviceRpc("attest_document_file_view_confirmation", { p_confirmation_id: ref, p_content_sha256: digest });
+  if (attested.error) return allowRefusal(attested.error, log, "attest");
+  if (attested.data !== true) return json(502, { error: "upstream_unexpected_shape" });
+  // The digest itself is NOT returned: the reference is opaque, and the owner's device has no use for it.
+  return json(200, { result: "ready", confirmationRef: ref, expiresAt, fileVersion: input.fileVersion });
+}
+
+/** THE OWNER PRESSED ALLOW. `confirmationRef` is the reference their dialog carried. */
+export async function allowDocumentFileView(deps: FileViewingDeps, confirmationRef: string): Promise<Response> {
+  const log = deps.log ?? (() => undefined);
+
+  // AS THE CALLER: the reference is theirs, attested, unused and unexpired, and what it names still holds.
+  const gate = await deps.rpc("authorize_document_file_view_allow", { p_confirmation_id: confirmationRef });
+  if (gate.error) return allowRefusal(gate.error, log, "allow gate");
+  const row = firstRow(gate.data);
+  if (!row) return json(502, { error: "upstream_unexpected_shape" });
+  if (row.already_allowed === true) return json(200, { result: "already_allowed" });
   if (row.already_allowed !== false || typeof row.storage_path !== "string" || row.storage_path.length === 0) {
     return json(502, { error: "upstream_unexpected_shape" });
   }
 
-  const read = await readBounded(deps, row.storage_path, row.stored_size_bytes, ceilingOf(row));
-  if (!read.ok) {
-    log(`allow_file_view: stored object not read (${read.why})`);
-    return json(502, { error: "storage_error" });
-  }
-  const digest = await deps.sha256Hex(read.bytes);
-  if (!DIGEST_RE.test(digest)) return json(502, { error: "storage_error" });
+  // THE SECOND READ. What is stored NOW must be what was digested before the dialog was shown.
+  const digest = await digestOf(deps, row, log, "an Allow");
+  if (digest === null) return json(502, { error: "storage_error" });
 
-  // The routine asks everything again under the estate lock, with the digest the SERVER established.
-  const r = await deps.rpc("allow_document_file_view", { ...binding, p_content_sha256: digest });
+  // The routine compares the two digests and asks everything again under the estate lock.
+  const r = await deps.serviceRpc("complete_document_file_view_allow", { p_confirmation_id: confirmationRef, p_content_sha256: digest });
   if (r.error) return allowRefusal(r.error, log, "allow");
+  if (r.data === "content_changed") return json(409, { error: "file_view_content_changed" });
   if (r.data !== "allowed" && r.data !== "already_allowed") return json(502, { error: "upstream_unexpected_shape" });
-  return json(200, { result: r.data, fileVersion: input.fileVersion });
+  return json(200, { result: r.data });
 }
 
 export async function turnOffDocumentFileView(deps: FileViewingDeps, grantId: string): Promise<Response> {

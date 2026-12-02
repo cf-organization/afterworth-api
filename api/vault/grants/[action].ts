@@ -1,6 +1,6 @@
 /**
  * POST /api/vault/grants/[action]   where action ∈ {create, create_asset, revoke, approve, list, list_asset, update_asset, update_document,
- *                                                    file_view_state, allow_file_view, turn_off_file_view, open_file}
+ *                                                    file_view_state, prepare_file_view, allow_file_view, turn_off_file_view, open_file}
  *
  * ONE serverless function serving all four document-grant routes — consolidated to fit the
  * Vercel Hobby 12-function-per-deployment cap (matches the access-requests/[action].ts
@@ -24,7 +24,9 @@
  *   update_asset    { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, category)
  *   update_document { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, document)
  *   file_view_state    { documentId }                                    -> { estateId, documentId, fileVersion, grants: [{ grantId, granteeUserId, eligible, allowed }] }  (owner)
- *   allow_file_view    { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result, fileVersion }  (owner; 409 file_view_binding_changed | file_view_file_changed | file_view_not_eligible)
+ *   prepare_file_view  { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result: "ready", confirmationRef, expiresAt, fileVersion } | { result: "already_allowed", fileVersion }
+ *                      (owner; BEFORE the dialog: the server reads and digests the file; 409 file_view_binding_changed | file_view_file_changed | file_view_not_eligible)
+ *   allow_file_view    { confirmationRef } -> { result }  (owner; 409 file_view_confirmation_invalid | file_view_content_changed | file_view_binding_changed | file_view_file_changed | file_view_not_eligible)
  *   turn_off_file_view { grantId }                                       -> { result }  (owner)
  *   open_file          { documentId }                                    -> the file's bytes, or 404 file_not_available (no reason given)
  * Errors (RPC SQLSTATE -> HTTP, message passed through): 42501->403, 23505->409, P0001->400,
@@ -33,24 +35,41 @@
 
 import { enforce } from "../../../lib/rateLimit.js";
 import { verifyJwt, getAuthedSupabaseClient, AuthError } from "../../../lib/auth.js";
+import { createClient } from "@supabase/supabase-js";
 import type { PostgrestError } from "@supabase/supabase-js";
 import { type GrantRow, toGrantWire, grantRpcErrorResponse } from "../../../lib/grants.js";
 import {
-  type FileViewingDeps, allowDocumentFileView, openDocumentFile, readFileViewState, turnOffDocumentFileView,
+  ATTESTING_ROUTINES, type FileViewingDeps, allowDocumentFileView, openDocumentFile, prepareDocumentFileView,
+  readFileViewState, turnOffDocumentFileView,
 } from "../../../lib/vault/fileViewing.js";
 
 const DOCUMENTS_BUCKET = "documents";
 
 /**
- * The real collaborators for lib/vault/fileViewing.ts. Routines run AS THE CALLER (their JWT). The
- * service role is used for exactly one thing — reading the one stored object a routine has just
- * authorized — and is created only when that read is about to happen.
+ * The real collaborators for lib/vault/fileViewing.ts. Every decision about WHO runs AS THE CALLER
+ * (their JWT). The service credential is used for exactly two things: reading the one stored object
+ * a routine has just authorized, and calling the three attesting routines (a digest, a release) that
+ * a signed-in client has no privilege to execute. Those routines read who the person is from a row
+ * that person's own session created; nothing here tells the database who the caller is.
  */
 function fileViewingDeps(jwt: string): FileViewingDeps {
   const authed = getAuthedSupabaseClient(jwt);
   return {
     rpc: async (fn, args) => {
       const { data, error } = await authed.rpc(fn, args);
+      return { data, error: error ? { code: error.code, message: error.message } : null };
+    },
+    serviceRpc: async (fn, args) => {
+      // A closed list, enforced here as well as by the type: the server connection never calls anything else.
+      if (!(ATTESTING_ROUTINES as readonly string[]).includes(fn)) return { data: null, error: { code: "42501", message: "not_an_attesting_routine" } };
+      const supabaseUrl = process.env.SUPABASE_URL;
+      const serviceKey = process.env.SUPABASE_SECRET_KEY;
+      if (!supabaseUrl || !serviceKey) {
+        console.error("vault file viewing: SUPABASE_URL / SUPABASE_SECRET_KEY not configured");
+        return { data: null, error: { code: "config", message: "not_configured" } };
+      }
+      const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+      const { data, error } = await admin.rpc(fn, args);
       return { data, error: error ? { code: error.code, message: error.message } : null };
     },
     openObject: async (path, signal) => {
@@ -90,8 +109,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const ACTIONS = new Set([
   "create", "create_asset", "revoke", "approve", "list", "list_asset", "update_asset", "update_document",
   // Vault file viewing (migration 0072). They live in this function because the deployment is at the
-  // Hobby 12-function ceiling; all four are thin calls into lib/vault/fileViewing.ts.
-  "file_view_state", "allow_file_view", "turn_off_file_view", "open_file",
+  // Hobby 12-function ceiling; all five are thin calls into lib/vault/fileViewing.ts.
+  "file_view_state", "prepare_file_view", "allow_file_view", "turn_off_file_view", "open_file",
 ]);
 const ROLES = new Set(["beneficiary", "professional_delegate"]);
 const TIERS = new Set([
@@ -216,14 +235,21 @@ export async function POST(req: Request): Promise<Response> {
     const state = await readFileViewState(fileViewingDeps(user.jwt), documentId);
     return state instanceof Response ? state : jsonResponse(200, state);
   }
-  if (action === "allow_file_view") {
-    //   { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result: "allowed" | "already_allowed", fileVersion }
-    //   ALL FIVE are what the owner's confirmation was shown for; none is defaulted or looked up here.
+  if (action === "prepare_file_view") {
+    //   { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result: "ready", confirmationRef, expiresAt, fileVersion }
+    //   BEFORE the owner is shown the dialog. ALL FIVE are required; none is defaulted or looked up here.
     const id = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
     const estateId = id(o.estateId), documentId = id(o.documentId), granteeUserId = id(o.granteeUserId), grantId = id(o.grantId);
     const fileVersion = typeof o.fileVersion === "number" && Number.isInteger(o.fileVersion) && o.fileVersion >= 1 ? o.fileVersion : null;
     if (![estateId, documentId, granteeUserId, grantId].every((v) => UUID_RE.test(v)) || fileVersion === null) return errorResponse(400, "invalid_request");
-    return allowDocumentFileView(fileViewingDeps(user.jwt), { estateId, documentId, granteeUserId, grantId, fileVersion });
+    return prepareDocumentFileView(fileViewingDeps(user.jwt), { estateId, documentId, granteeUserId, grantId, fileVersion });
+  }
+  if (action === "allow_file_view") {
+    //   { confirmationRef } -> { result: "allowed" | "already_allowed" }
+    //   The reference names everything; the request carries nothing else that could disagree with it.
+    const confirmationRef = typeof o.confirmationRef === "string" ? o.confirmationRef.trim().toLowerCase() : "";
+    if (!UUID_RE.test(confirmationRef)) return errorResponse(400, "invalid_request");
+    return allowDocumentFileView(fileViewingDeps(user.jwt), confirmationRef);
   }
   if (action === "turn_off_file_view") {
     //   { grantId } -> { result: "turned_off" | "already_off" }

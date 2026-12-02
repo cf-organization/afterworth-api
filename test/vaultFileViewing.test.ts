@@ -1,5 +1,5 @@
 /**
- * VAULT FILE VIEWING — response behaviour of lib/vault/fileViewing.ts and its four route actions.
+ * VAULT FILE VIEWING — response behaviour of lib/vault/fileViewing.ts and its five route actions.
  *
  * ★ WHAT IS REAL AND WHAT IS NOT. The functions under test, their ordering, their refusals, their
  *   bounded reader and the bytes they return are real. The database and the bucket are a script: every
@@ -12,8 +12,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  type FileViewingDeps, type RpcAnswer, allowDocumentFileView, openDocumentFile, readBounded, readFileViewState,
-  readOpenableDocumentIds, turnOffDocumentFileView,
+  ATTESTING_ROUTINES, type FileViewingDeps, type RpcAnswer, allowDocumentFileView, openDocumentFile, prepareDocumentFileView, readBounded,
+  readFileViewState, readOpenableDocumentIds, turnOffDocumentFileView,
 } from "../lib/vault/fileViewing.js";
 
 const DOC = "11111111-1111-4111-8111-111111111111";
@@ -22,6 +22,9 @@ const OTHER_GRANT = "44444444-4444-4444-8444-444444444444";
 const ESTATE = "55555555-5555-4555-8555-555555555555";
 const PERSON = "66666666-6666-4666-8666-666666666666";
 const APPROVAL_1 = "77777777-7777-4777-8777-777777777771";
+const ATTEMPT_1 = "88888888-8888-4888-8888-888888888881";
+const REF = "99999999-9999-4999-8999-999999999991";
+const EXPIRES = "2026-12-01T12:10:00+00:00";
 const PATH = `estates/${ESTATE}/vault/${DOC}.pdf`;
 const V1 = new TextEncoder().encode("%PDF-1.7 version one — synthetic bytes");
 const V2 = new TextEncoder().encode("%PDF-1.7 version TWO — different synthetic bytes");
@@ -32,8 +35,14 @@ const BINDING_ARGS = { p_estate_id: ESTATE, p_document_id: DOC, p_grantee_user_i
 interface Script {
   authorize: RpcAnswer;
   release: RpcAnswer;
+  /** begin_document_file_view_confirmation (as the caller). */
+  begin: RpcAnswer;
+  /** attest_document_file_view_confirmation (server connection). */
+  attest: RpcAnswer;
+  /** authorize_document_file_view_allow (as the caller). */
   gate: RpcAnswer;
   state: RpcAnswer;
+  /** complete_document_file_view_allow (server connection). */
   allow: RpcAnswer;
   turnOff: RpcAnswer;
   /** What the bucket holds. */
@@ -47,6 +56,8 @@ function harness(over: Partial<Script> = {}) {
   const script: Script = {
     authorize: { data: [authRow("grantee", 1, sha(V1))], error: null },
     release: { data: true, error: null },
+    begin: { data: [beginRow()], error: null },
+    attest: { data: true, error: null },
     gate: { data: [gateRow()], error: null },
     state: { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 1, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON }], error: null },
     allow: { data: "allowed", error: null },
@@ -59,17 +70,27 @@ function harness(over: Partial<Script> = {}) {
   const calls: string[] = [];
   const rpcArgs: Record<string, Record<string, unknown>> = {};
   const io = { delivered: 0, cancelled: false, aborted: false };
+  /** Which connection each routine was called on — the whole point of the attestation rule. */
+  const via: Record<string, "caller" | "server"> = {};
   const deps: FileViewingDeps = {
     rpc: async (fn, args) => {
-      calls.push(fn); rpcArgs[fn] = args;
+      calls.push(fn); rpcArgs[fn] = args; via[fn] = "caller";
       switch (fn) {
         case "authorize_document_file_open": return script.authorize;
-        case "release_document_file_open": return script.release;
-        case "authorize_document_file_approval_read": return script.gate;
+        case "begin_document_file_view_confirmation": return script.begin;
+        case "authorize_document_file_view_allow": return script.gate;
         case "document_file_view_state": return script.state;
-        case "allow_document_file_view": return script.allow;
         case "turn_off_document_file_view": return script.turnOff;
-        default: throw new Error(`unexpected routine ${fn}`);
+        default: throw new Error(`unexpected routine as the caller: ${fn}`);
+      }
+    },
+    serviceRpc: async (fn, args) => {
+      calls.push(fn); rpcArgs[fn] = args; via[fn] = "server";
+      switch (fn as string) {
+        case "release_document_file_open": return script.release;
+        case "attest_document_file_view_confirmation": return script.attest;
+        case "complete_document_file_view_allow": return script.allow;
+        default: throw new Error(`unexpected routine on the server connection: ${fn}`);
       }
     },
     openObject: async (path, signal) => {
@@ -94,14 +115,18 @@ function harness(over: Partial<Script> = {}) {
     sha256Hex: async (bytes) => sha(bytes),
     readTimeoutMs: script.timeoutMs,
   };
-  return { deps, calls, rpcArgs, script, io };
+  return { deps, calls, rpcArgs, script, io, via };
 }
 /** What `authorize_document_file_open` answers. `stored_size_bytes` is what STORAGE says the object weighs. */
 function authRow(opener: string, version: number, digest: string | null, extra: Record<string, unknown> = {}) {
   return {
     opener, storage_path: PATH, mime_type: "application/pdf", size_bytes: 10, file_version: version, content_sha256: digest,
-    max_upload_bytes: 1024 * 1024, approval_id: opener === "grantee" ? APPROVAL_1 : null, stored_size_bytes: V1.byteLength, ...extra,
+    max_upload_bytes: 1024 * 1024, approval_id: opener === "grantee" ? APPROVAL_1 : null, stored_size_bytes: V1.byteLength,
+    attempt_id: ATTEMPT_1, ...extra,
   };
+}
+function beginRow(extra: Record<string, unknown> = {}) {
+  return { confirmation_id: REF, storage_path: PATH, stored_size_bytes: V1.byteLength, max_upload_bytes: 1024 * 1024, already_allowed: false, expires_at: EXPIRES, ...extra };
 }
 function gateRow(extra: Record<string, unknown> = {}) {
   return { storage_path: PATH, stored_size_bytes: V1.byteLength, max_upload_bytes: 1024 * 1024, already_allowed: false, ...extra };
@@ -120,10 +145,16 @@ describe("opening a file", () => {
     expect(h.calls).toEqual(["authorize_document_file_open", `read:${PATH}`, "release_document_file_open"]);
   });
 
-  it("★ the last look names the approval the attempt was authorized under AND the digest of the buffer held", async () => {
+  it("★ the last look names THE ATTEMPT this caller was authorized for AND the digest of the buffer held — and nothing that says who the caller is", async () => {
     const h = harness();
     await openDocumentFile(h.deps, DOC);
-    expect(h.rpcArgs.release_document_file_open).toEqual({ p_document_id: DOC, p_file_version: 1, p_approval_id: APPROVAL_1, p_content_sha256: sha(V1) });
+    expect(h.rpcArgs.release_document_file_open).toEqual({ p_attempt_id: ATTEMPT_1, p_content_sha256: sha(V1) });
+  });
+
+  it("★ the authorization is asked AS THE CALLER and the release is stated ON THE SERVER CONNECTION — never the other way round", async () => {
+    const h = harness();
+    await openDocumentFile(h.deps, DOC);
+    expect(h.via).toEqual({ authorize_document_file_open: "caller", release_document_file_open: "server" });
   });
 
   it("the response carries no link and asks not to be kept: inline, no-store, no ranges, typed, nosniff", async () => {
@@ -142,7 +173,7 @@ describe("opening a file", () => {
     const r = await openDocumentFile(h.deps, DOC);
     expect(r.status).toBe(200);
     expect(Buffer.from(await bytesOf(r)).equals(Buffer.from(V2))).toBe(true);
-    expect(h.rpcArgs.release_document_file_open).toEqual({ p_document_id: DOC, p_file_version: 3, p_approval_id: null, p_content_sha256: sha(V2) });
+    expect(h.rpcArgs.release_document_file_open).toEqual({ p_attempt_id: ATTEMPT_1, p_content_sha256: sha(V2) });
   });
 
   it("a stored type outside the viewable set is sent as opaque bytes, never as something a browser would run", async () => {
@@ -160,6 +191,7 @@ describe("opening a file", () => {
     ["a grantee approval carries NO digest", { authorize: { data: [authRow("grantee", 1, null)], error: null } }, { read: false }],
     ["a grantee approval carries a malformed digest", { authorize: { data: [authRow("grantee", 1, "abc")], error: null } }, { read: false }],
     ["a grantee attempt names NO approval", { authorize: { data: [authRow("grantee", 1, sha(V1), { approval_id: null })], error: null } }, { read: false }],
+    ["the attempt has no id (nothing the release could be asked about)", { authorize: { data: [authRow("grantee", 1, sha(V1), { attempt_id: null })], error: null } }, { read: false }],
     ["an owner attempt claims to be under an approval", { authorize: { data: [authRow("owner", 1, null, { approval_id: APPROVAL_1 })], error: null } }, { read: false }],
     ["storage has no size for the object", { authorize: { data: [authRow("grantee", 1, sha(V1), { stored_size_bytes: null })], error: null } }, { read: false }],
     ["storage says the object is larger than the ceiling", { authorize: { data: [authRow("grantee", 1, sha(V1), { max_upload_bytes: 4 })], error: null } }, { read: false }],
@@ -199,10 +231,10 @@ describe("opening a file", () => {
     expect(await refusalOf(r)).toBe(REFUSAL);
     expect(h.rpcArgs.release_document_file_open.p_content_sha256).toBe(sha(tampered));
     expect(h.rpcArgs.release_document_file_open.p_content_sha256).not.toBe(sha(V1));
-    expect(h.rpcArgs.release_document_file_open.p_approval_id).toBe(APPROVAL_1);
+    expect(h.rpcArgs.release_document_file_open.p_attempt_id).toBe(ATTEMPT_1);
   });
 
-  it("★ Turn off, then a fresh Allow, while an earlier open is pending: the pending open asks for release under ITS approval, and a no sends nothing", async () => {
+  it("★ Turn off, then a fresh Allow, while an earlier open is pending: the pending open asks for release of ITS attempt, and a no sends nothing", async () => {
     // The database side of this is proven on a real database (verifier, "an earlier pending open").
     // Here: the open that was authorized under approval 1 must present approval 1 — never "whatever is
     // live now" — and must send nothing when the routine, now holding approval 2, answers no.
@@ -210,7 +242,7 @@ describe("opening a file", () => {
     const r = await openDocumentFile(h.deps, DOC);
     expect(await refusalOf(r)).toBe(REFUSAL);
     expect(h.calls.filter((c) => c === "authorize_document_file_open").length).toBe(1);   // it does not re-authorize to pick up the new approval
-    expect(h.rpcArgs.release_document_file_open.p_approval_id).toBe(APPROVAL_1);
+    expect(h.rpcArgs.release_document_file_open.p_attempt_id).toBe(ATTEMPT_1);            // the attempt made under approval 1, which the database remembers
   });
 
   it("an upstream fault that is NOT a decision is reported as one (502), and reads nothing", async () => {
@@ -294,27 +326,117 @@ describe("★ bounded storage reads — before the first byte, and while bufferi
   });
 });
 
-describe("allowing a person to view the file", () => {
-  it("positive control — the gate and the Allow both carry the five-part binding; the digest is the SHA-256 of the bytes the server read", async () => {
+const p0001 = (message: string) => ({ data: null, error: { code: "P0001", message } });
+
+describe("preparing the owner's confirmation — the bytes are established BEFORE any dialog", () => {
+  it("positive control — the gate carries the five-part binding as the caller; the digest attested is the SHA-256 of the bytes the server read; the owner gets only an opaque reference", async () => {
     const h = harness();
-    const r = await allowDocumentFileView(h.deps, BINDING);
+    const r = await prepareDocumentFileView(h.deps, BINDING);
     expect(r.status).toBe(200);
-    expect(await r.json()).toEqual({ result: "allowed", fileVersion: 1 });
-    expect(h.rpcArgs.authorize_document_file_approval_read).toEqual(BINDING_ARGS);
-    expect(h.rpcArgs.allow_document_file_view).toEqual({ ...BINDING_ARGS, p_content_sha256: sha(V1) });
-    expect(h.calls).toEqual(["authorize_document_file_approval_read", `read:${PATH}`, "allow_document_file_view"]);
+    const body = await r.json();
+    expect(body).toEqual({ result: "ready", confirmationRef: REF, expiresAt: EXPIRES, fileVersion: 1 });
+    expect(JSON.stringify(body)).not.toContain(sha(V1));                     // the digest never leaves the server
+    expect(h.rpcArgs.begin_document_file_view_confirmation).toEqual(BINDING_ARGS);
+    expect(h.rpcArgs.attest_document_file_view_confirmation).toEqual({ p_confirmation_id: REF, p_content_sha256: sha(V1) });
+    expect(h.calls).toEqual(["begin_document_file_view_confirmation", `read:${PATH}`, "attest_document_file_view_confirmation"]);
+    expect(h.via).toEqual({ begin_document_file_view_confirmation: "caller", attest_document_file_view_confirmation: "server" });
   });
 
-  it("★ an approval read is never recorded as an open: Allow does not call the open's routines at all", async () => {
+  it("★ preparing approves nothing and is never recorded as an open: it calls neither the completion nor the open's routines", async () => {
     const h = harness();
-    await allowDocumentFileView(h.deps, BINDING);
-    expect(h.calls).not.toContain("authorize_document_file_open");
-    expect(h.calls).not.toContain("release_document_file_open");
+    await prepareDocumentFileView(h.deps, BINDING);
+    for (const fn of ["complete_document_file_view_allow", "authorize_document_file_view_allow", "authorize_document_file_open", "release_document_file_open"]) expect(h.calls).not.toContain(fn);
   });
 
-  const p0001 = (message: string) => ({ data: null, error: { code: "P0001", message } });
+  const noRead: [string, Partial<Script>, number, string][] = [
+    ["the caller is not the estate owner", { begin: { data: null, error: { code: "42501", message: "not_estate_owner" } } }, 403, "forbidden"],
+    ["★ the grant now belongs to another person, document or estate", { begin: p0001("file_view_binding_changed") }, 409, "file_view_binding_changed"],
+    ["the grant is not eligible", { begin: p0001("file_view_not_eligible") }, 409, "file_view_not_eligible"],
+    ["the file is no longer the version the owner was shown", { begin: p0001("file_view_file_changed") }, 409, "file_view_file_changed"],
+    ["the gate fails upstream", { begin: { data: null, error: { code: "57014", message: "timeout" } } }, 502, "upstream_error"],
+    ["the gate answers with no row", { begin: { data: [], error: null } }, 502, "upstream_unexpected_shape"],
+    ["the gate answers without a reference", { begin: { data: [beginRow({ confirmation_id: null })], error: null } }, 502, "upstream_unexpected_shape"],
+    ["the gate answers without an expiry", { begin: { data: [beginRow({ expires_at: null })], error: null } }, 502, "upstream_unexpected_shape"],
+    ["the gate answers without saying whether it is already allowed", { begin: { data: [beginRow({ already_allowed: null })], error: null } }, 502, "upstream_unexpected_shape"],
+  ];
+  it.each(noRead)("★ nothing is read from storage and nothing is attested when %s", async (_n, over, status, code) => {
+    const h = harness(over);
+    const r = await prepareDocumentFileView(h.deps, BINDING);
+    expect(r.status).toBe(status);
+    expect((await r.json()).error).toBe(code);
+    expect(h.calls).toEqual(["begin_document_file_view_confirmation"]);
+  });
+
+  it("already allowed: says so, reads nothing, attests nothing, issues no reference", async () => {
+    // The row still names a readable object: "reads nothing" must hold because of the flag, not because there was nothing to read.
+    const h = harness({ begin: { data: [beginRow({ already_allowed: true, confirmation_id: null, expires_at: null })], error: null } });
+    const r = await prepareDocumentFileView(h.deps, BINDING);
+    expect(await r.json()).toEqual({ result: "already_allowed", fileVersion: 1 });
+    expect(h.calls).toEqual(["begin_document_file_view_confirmation"]);
+  });
+
+  const unreadable: [string, Partial<Script>][] = [
+    ["cannot be read", { stored: null }],
+    ["is larger than the ceiling by storage's own account", { begin: { data: [beginRow({ max_upload_bytes: 4 })], error: null } }],
+    ["has no stored size", { begin: { data: [beginRow({ stored_size_bytes: null })], error: null } }],
+    ["outruns its stored size while buffering", { stored: V2 }],
+    ["never answers", { stored: "hangs", timeoutMs: 25 }],
+  ];
+  it.each(unreadable)("a stored object that %s attests nothing and issues no reference", async (_n, over) => {
+    const h = harness(over);
+    const r = await prepareDocumentFileView(h.deps, BINDING);
+    expect(r.status).toBe(502);
+    const body = await r.json();
+    expect(body.error).toBe("storage_error");
+    expect(body.confirmationRef).toBeUndefined();
+    expect(h.calls).not.toContain("attest_document_file_view_confirmation");
+  });
+
+  it("★ a reference is handed out ONLY after the attestation said yes", async () => {
+    for (const attest of [{ data: false, error: null }, { data: null, error: null }, { data: "t", error: null }] as RpcAnswer[]) {
+      const r = await prepareDocumentFileView(harness({ attest }).deps, BINDING);
+      expect(r.status).toBe(502);
+      expect(JSON.stringify(await r.json())).not.toContain(REF);
+    }
+    const refused = await prepareDocumentFileView(harness({ attest: p0001("file_view_binding_changed") }).deps, BINDING);
+    expect(refused.status).toBe(409);
+    expect(JSON.stringify(await refused.json())).not.toContain(REF);
+    const lostOwnership = await prepareDocumentFileView(harness({ attest: { data: null, error: { code: "42501", message: "not_estate_owner" } } }).deps, BINDING);
+    expect(lostOwnership.status).toBe(403);
+  });
+});
+
+describe("allowing a person to view the file — the owner presents the reference", () => {
+  it("positive control — the reference is checked as the caller, the file is read AGAIN, and the completion is given the digest of THAT read on the server connection", async () => {
+    const h = harness();
+    const r = await allowDocumentFileView(h.deps, REF);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ result: "allowed" });
+    expect(h.rpcArgs.authorize_document_file_view_allow).toEqual({ p_confirmation_id: REF });
+    expect(h.rpcArgs.complete_document_file_view_allow).toEqual({ p_confirmation_id: REF, p_content_sha256: sha(V1) });
+    expect(h.calls).toEqual(["authorize_document_file_view_allow", `read:${PATH}`, "complete_document_file_view_allow"]);
+    expect(h.via).toEqual({ authorize_document_file_view_allow: "caller", complete_document_file_view_allow: "server" });
+  });
+
+  it("★ the bytes changed since the dialog: the completion is handed the digest of what is stored NOW (never a remembered one), and its refusal is passed on", async () => {
+    const changed = V1.map((b, i) => (i === 20 ? b ^ 1 : b));                 // same size, same path, different bytes
+    const h = harness({ stored: changed, allow: { data: "content_changed", error: null } });
+    const r = await allowDocumentFileView(h.deps, REF);
+    expect(r.status).toBe(409);
+    expect((await r.json()).error).toBe("file_view_content_changed");
+    expect(h.rpcArgs.complete_document_file_view_allow.p_content_sha256).toBe(sha(changed));
+    expect(h.rpcArgs.complete_document_file_view_allow.p_content_sha256).not.toBe(sha(V1));
+  });
+
+  it("★ an approval is never recorded as an open, and Allow never opens a new confirmation or attests one", async () => {
+    const h = harness();
+    await allowDocumentFileView(h.deps, REF);
+    for (const fn of ["authorize_document_file_open", "release_document_file_open", "begin_document_file_view_confirmation", "attest_document_file_view_confirmation"]) expect(h.calls).not.toContain(fn);
+  });
+
   const noRead: [string, Partial<Script>, number, string][] = [
     ["the caller is not the estate owner", { gate: { data: null, error: { code: "42501", message: "not_estate_owner" } } }, 403, "forbidden"],
+    ["★ the reference is unknown, somebody else's, unattested, used or expired", { gate: p0001("file_view_confirmation_invalid") }, 409, "file_view_confirmation_invalid"],
     ["★ the grant now belongs to another person, document or estate", { gate: p0001("file_view_binding_changed") }, 409, "file_view_binding_changed"],
     ["the grant is not eligible", { gate: p0001("file_view_not_eligible") }, 409, "file_view_not_eligible"],
     ["the file is no longer the version the owner was shown", { gate: p0001("file_view_file_changed") }, 409, "file_view_file_changed"],
@@ -324,29 +446,32 @@ describe("allowing a person to view the file", () => {
   ];
   it.each(noRead)("★ nothing is read from storage and nothing is recorded when %s", async (_n, over, status, code) => {
     const h = harness(over);
-    const r = await allowDocumentFileView(h.deps, BINDING);
+    const r = await allowDocumentFileView(h.deps, REF);
     expect(r.status).toBe(status);
     expect((await r.json()).error).toBe(code);
-    expect(h.calls).toEqual(["authorize_document_file_approval_read"]);
+    expect(h.calls).toEqual(["authorize_document_file_view_allow"]);
   });
 
   it("already allowed: says so, reads nothing, records nothing", async () => {
-    const h = harness({ gate: { data: [gateRow({ already_allowed: true, storage_path: null, stored_size_bytes: null })], error: null } });
-    const r = await allowDocumentFileView(h.deps, BINDING);
-    expect(await r.json()).toEqual({ result: "already_allowed", fileVersion: 1 });
-    expect(h.calls).toEqual(["authorize_document_file_approval_read"]);
+    // The row still names a readable object: "reads nothing" must hold because of the flag, not because there was nothing to read.
+    const h = harness({ gate: { data: [gateRow({ already_allowed: true })], error: null } });
+    const r = await allowDocumentFileView(h.deps, REF);
+    expect(await r.json()).toEqual({ result: "already_allowed" });
+    expect(h.calls).toEqual(["authorize_document_file_view_allow"]);
   });
 
-  it("★ the binding changes DURING the confirmation — after the read, before the record: the routine has the last word and nothing is approved", async () => {
-    for (const code of ["file_view_binding_changed", "file_view_file_changed", "file_view_not_eligible"] as const) {
+  it("★ something changes AFTER the second read, before the record: the completing routine has the last word and nothing is approved", async () => {
+    for (const code of ["file_view_binding_changed", "file_view_file_changed", "file_view_not_eligible", "file_view_confirmation_invalid"] as const) {
       const h = harness({ allow: p0001(code) });
-      const r = await allowDocumentFileView(h.deps, BINDING);
+      const r = await allowDocumentFileView(h.deps, REF);
       expect(r.status).toBe(409);
       expect((await r.json()).error).toBe(code);
-      expect(h.calls).toEqual(["authorize_document_file_approval_read", `read:${PATH}`, "allow_document_file_view"]);
+      expect(h.calls).toEqual(["authorize_document_file_view_allow", `read:${PATH}`, "complete_document_file_view_allow"]);
     }
-    const lostOwnership = await allowDocumentFileView(harness({ allow: { data: null, error: { code: "42501", message: "not_estate_owner" } } }).deps, BINDING);
+    const lostOwnership = await allowDocumentFileView(harness({ allow: { data: null, error: { code: "42501", message: "not_estate_owner" } } }).deps, REF);
     expect(lostOwnership.status).toBe(403);
+    const nonsense = await allowDocumentFileView(harness({ allow: { data: true, error: null } }).deps, REF);
+    expect(nonsense.status).toBe(502);                                       // only the two known words are a yes
   });
 
   const unreadable: [string, Partial<Script>][] = [
@@ -358,10 +483,28 @@ describe("allowing a person to view the file", () => {
   ];
   it.each(unreadable)("a stored object that %s records nothing", async (_n, over) => {
     const h = harness(over);
-    const r = await allowDocumentFileView(h.deps, BINDING);
+    const r = await allowDocumentFileView(h.deps, REF);
     expect(r.status).toBe(502);
     expect((await r.json()).error).toBe("storage_error");
-    expect(h.calls).not.toContain("allow_document_file_view");
+    expect(h.calls).not.toContain("complete_document_file_view_allow");
+  });
+});
+
+describe("★ who may attest — the server connection states facts, and only these three", () => {
+  it("the closed list is exactly the digest attestation, the completion and the release", () => {
+    expect([...ATTESTING_ROUTINES].sort()).toEqual(["attest_document_file_view_confirmation", "complete_document_file_view_allow", "release_document_file_open"]);
+  });
+
+  it("in the library, every decision about WHO goes through `rpc` (the caller) and only the three attesting routines go through `serviceRpc`", () => {
+    const lib = readFileSync(new URL("../lib/vault/fileViewing.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    const asCaller = [...lib.matchAll(/(?:deps\.)?rpc\("([a-z_]+)"/g)].map((m) => m[1]).sort();
+    const onServer = [...lib.matchAll(/deps\.serviceRpc\("([a-z_]+)"/g)].map((m) => m[1]).sort();
+    expect(onServer).toEqual([...ATTESTING_ROUTINES].sort());
+    expect(asCaller).toEqual(["authorize_document_file_open", "authorize_document_file_view_allow", "begin_document_file_view_confirmation", "document_file_view_hints", "document_file_view_state", "turn_off_document_file_view"]);
+    expect(asCaller.filter((fn) => (ATTESTING_ROUTINES as readonly string[]).includes(fn))).toEqual([]);
+    // Nothing that names the person is ever sent on the server connection: the database reads it from its own row.
+    for (const m of lib.matchAll(/deps\.serviceRpc\("[a-z_]+",\s*\{([^}]*)\}/g)) expect(m[1]).not.toMatch(/user|caller|owner|uid|jwt/i);
+    expect([...lib.matchAll(/deps\.serviceRpc\("[a-z_]+",\s*\{([^}]*)\}/g)].length).toBe(3);   // positive control: the three calls were found
   });
 });
 
@@ -393,7 +536,18 @@ describe("turning it off, the owner's state, and the list hint", () => {
 });
 
 // ── through the ROUTE ────────────────────────────────────────────────────────────────────────────
-const r = vi.hoisted(() => ({ rpcs: [] as { fn: string; args: Record<string, unknown> }[], answers: {} as Record<string, { data: unknown; error: { code: string; message: string } | null }> }));
+const r = vi.hoisted(() => ({
+  rpcs: [] as { fn: string; args: Record<string, unknown> }[],
+  /** Calls made with the SERVICE credential, and the key each client was built with. */
+  serviceRpcs: [] as { fn: string; args: Record<string, unknown>; key: string }[],
+  answers: {} as Record<string, { data: unknown; error: { code: string; message: string } | null }>,
+}));
+vi.mock("@supabase/supabase-js", () => ({
+  createClient: (_url: string, key: string) => ({
+    rpc: async (fn: string, args: Record<string, unknown>) => { r.serviceRpcs.push({ fn, args, key }); return r.answers[fn] ?? { data: null, error: { code: "P0001", message: "file_view_confirmation_invalid" } }; },
+    from: () => { throw new Error("a file-viewing action must not read or write a table directly"); },
+  }),
+}));
 vi.mock("../lib/auth.js", () => {
   class AuthError extends Error { kind = "invalid" as const; }
   return {
@@ -411,8 +565,12 @@ import { POST } from "../api/vault/grants/[action].js";
 const post = (action: string, body: unknown) =>
   POST(new Request(`https://synthetic.invalid/api/vault/grants/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
 
-describe("the four route actions", () => {
-  beforeEach(() => { r.rpcs.length = 0; r.answers = {}; });
+describe("the five route actions", () => {
+  beforeEach(() => {
+    r.rpcs.length = 0; r.serviceRpcs.length = 0; r.answers = {};
+    process.env.SUPABASE_URL = "https://synthetic.invalid";
+    process.env.SUPABASE_SECRET_KEY = "synthetic-service-key";
+  });
 
   it("open_file hands exactly the document id to the routine, and a refusal is the one refusal", async () => {
     const res = await post("open_file", { documentId: DOC, storagePath: "estates/x/vault/evil.pdf", estateId: ESTATE });
@@ -423,28 +581,54 @@ describe("the four route actions", () => {
   it.each([
     ["open_file", {}], ["open_file", { documentId: "not-a-uuid" }],
     ["file_view_state", { documentId: 7 }],
-    ["allow_file_view", { ...BINDING, fileVersion: undefined }],
-    ["allow_file_view", { ...BINDING, fileVersion: 0 }],
-    ["allow_file_view", { ...BINDING, fileVersion: 1.5 }],
-    ["allow_file_view", { ...BINDING, fileVersion: "1" }],
-    ["allow_file_view", { ...BINDING, estateId: undefined }],
-    ["allow_file_view", { ...BINDING, granteeUserId: undefined }],
-    ["allow_file_view", { ...BINDING, granteeUserId: "someone" }],
-    ["allow_file_view", { ...BINDING, documentId: undefined }],
-    ["allow_file_view", { ...BINDING, grantId: undefined }],
+    ["prepare_file_view", { ...BINDING, fileVersion: undefined }],
+    ["prepare_file_view", { ...BINDING, fileVersion: 0 }],
+    ["prepare_file_view", { ...BINDING, fileVersion: 1.5 }],
+    ["prepare_file_view", { ...BINDING, fileVersion: "1" }],
+    ["prepare_file_view", { ...BINDING, estateId: undefined }],
+    ["prepare_file_view", { ...BINDING, granteeUserId: undefined }],
+    ["prepare_file_view", { ...BINDING, granteeUserId: "someone" }],
+    ["prepare_file_view", { ...BINDING, documentId: undefined }],
+    ["prepare_file_view", { ...BINDING, grantId: undefined }],
+    ["allow_file_view", {}],
+    ["allow_file_view", { confirmationRef: "not-a-reference" }],
+    ["allow_file_view", { confirmationRef: 7 }],
+    ["allow_file_view", BINDING],                                            // the old five-field body carries no reference
     ["turn_off_file_view", { grantId: "" }],
   ])("%s with a malformed body %j is refused before any routine is called", async (action, body) => {
     const res = await post(action, body);
     expect(res.status).toBe(400);
     expect(r.rpcs).toEqual([]);
+    expect(r.serviceRpcs).toEqual([]);
   });
 
-  it("★ allow_file_view hands the routine the five identities exactly as the confirmation named them — none is looked up or defaulted", async () => {
-    r.answers.authorize_document_file_approval_read = { data: null, error: { code: "P0001", message: "file_view_binding_changed" } };
-    const res = await post("allow_file_view", BINDING);
+  it("★ prepare_file_view hands the routine the five identities exactly as the owner's screen named them — none is looked up or defaulted — and a refusal uses no service credential", async () => {
+    r.answers.begin_document_file_view_confirmation = { data: null, error: { code: "P0001", message: "file_view_binding_changed" } };
+    const res = await post("prepare_file_view", BINDING);
     expect(res.status).toBe(409);
     expect((await res.json()).error).toBe("file_view_binding_changed");
-    expect(r.rpcs).toEqual([{ fn: "authorize_document_file_approval_read", args: BINDING_ARGS }]);
+    expect(r.rpcs).toEqual([{ fn: "begin_document_file_view_confirmation", args: BINDING_ARGS }]);
+    expect(r.serviceRpcs).toEqual([]);
+  });
+
+  it("★ allow_file_view sends ONLY the reference, as the caller; a refused reference reads nothing and uses no service credential", async () => {
+    r.answers.authorize_document_file_view_allow = { data: null, error: { code: "P0001", message: "file_view_confirmation_invalid" } };
+    const res = await post("allow_file_view", { confirmationRef: REF.toUpperCase(), digest: "f".repeat(64), fileVersion: 9 });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe("file_view_confirmation_invalid");
+    expect(r.rpcs).toEqual([{ fn: "authorize_document_file_view_allow", args: { p_confirmation_id: REF } }]);   // nothing else from the body is used — least of all a digest
+    expect(r.serviceRpcs).toEqual([]);
+  });
+
+  it("★ the route's server connection uses the service credential, for an attesting routine only, and is not told who the caller is", async () => {
+    const route = readFileSync(new URL("../api/vault/grants/[action].ts", import.meta.url), "utf8");
+    const svc = route.slice(route.indexOf("serviceRpc: async (fn, args) => {"), route.indexOf("openObject: async (path, signal) => {"));
+    expect(svc.length).toBeGreaterThan(200);                                 // positive control: the block was found
+    expect(svc).toMatch(/ATTESTING_ROUTINES as readonly string\[\]\)\.includes\(fn\)/);
+    expect(svc).toMatch(/process\.env\.SUPABASE_SECRET_KEY/);
+    expect(svc).not.toMatch(/jwt|userId|user\./);
+    // …and the caller's own client is never built with that credential.
+    expect(route.slice(route.indexOf("function fileViewingDeps"), route.indexOf("serviceRpc: async"))).toMatch(/getAuthedSupabaseClient\(jwt\)/);
   });
 
   it("file_view_state and turn_off_file_view reach their routines", async () => {
@@ -458,8 +642,8 @@ describe("the four route actions", () => {
     const route = readFileSync(new URL("../api/vault/grants/[action].ts", import.meta.url), "utf8");
     const set = route.slice(route.indexOf("const ACTIONS = new Set(["), route.indexOf("]);", route.indexOf("const ACTIONS = new Set([")));
     const actions = [...set.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
-    expect(actions).toEqual(expect.arrayContaining(["create", "list", "open_file", "allow_file_view", "turn_off_file_view", "file_view_state"]));
-    expect(actions.length).toBe(12);
+    expect(actions).toEqual(expect.arrayContaining(["create", "list", "open_file", "prepare_file_view", "allow_file_view", "turn_off_file_view", "file_view_state"]));
+    expect(actions.length).toBe(13);
     const registry = readFileSync(new URL("../lib/rateLimit.ts", import.meta.url), "utf8");
     const missing = actions.filter((a) => !new RegExp(`^\\s*vault_grants_${a}:\\s*\\{`, "m").test(registry));
     expect(missing).toEqual([]);
@@ -472,7 +656,7 @@ describe("★ a database WITHOUT migration 0072 — every byte-reading action fa
   // answers 42883. Both are scripted for EVERY routine at once, which is the real pre-0072 state.
   const missing = (code: string) => ({ data: null, error: { code, message: "Could not find the function" } });
   const without0072 = (code: string) =>
-    harness({ authorize: missing(code), release: missing(code), gate: missing(code), state: missing(code), allow: missing(code), turnOff: missing(code) });
+    harness({ authorize: missing(code), release: missing(code), begin: missing(code), attest: missing(code), gate: missing(code), state: missing(code), allow: missing(code), turnOff: missing(code) });
 
   it.each([["PGRST202"], ["42883"]])("open_file (%s): no stored object is read and no byte is sent — for an owner as for anyone", async (code) => {
     const h = without0072(code);
@@ -483,14 +667,17 @@ describe("★ a database WITHOUT migration 0072 — every byte-reading action fa
     expect(h.calls).toEqual(["authorize_document_file_open"]);
   });
 
-  it.each([["PGRST202"], ["42883"]])("allow_file_view (%s): the gate cannot be passed, so nothing is read or recorded", async (code) => {
+  it.each([["PGRST202"], ["42883"]])("prepare_file_view and allow_file_view (%s): the gate cannot be passed, so nothing is read, attested or recorded", async (code) => {
     const h = without0072(code);
-    const r = await allowDocumentFileView(h.deps, BINDING);
-    expect(r.status).toBe(502);
-    expect(h.calls).toEqual(["authorize_document_file_approval_read"]);
+    const prepared = await prepareDocumentFileView(h.deps, BINDING);
+    expect(prepared.status).toBe(502);
+    expect(JSON.stringify(await prepared.json())).not.toContain("confirmationRef");
+    const allowed = await allowDocumentFileView(h.deps, REF);
+    expect(allowed.status).toBe(502);
+    expect(h.calls).toEqual(["begin_document_file_view_confirmation", "authorize_document_file_view_allow"]);
   });
 
-  it("★ an attempt authorized by an OLDER routine set (no approval id, no stored size) is not served on trust", async () => {
+  it("★ an attempt authorized by an OLDER routine set (no approval id, no stored size, no attempt id) is not served on trust", async () => {
     const old = { opener: "grantee", storage_path: PATH, mime_type: "application/pdf", size_bytes: 10, file_version: 1, content_sha256: sha(V1), max_upload_bytes: 1024 * 1024 };
     const h = harness({ authorize: { data: [old], error: null } });
     expect(await refusalOf(await openDocumentFile(h.deps, DOC))).toBe(REFUSAL);
@@ -503,16 +690,21 @@ describe("★ a database WITHOUT migration 0072 — every byte-reading action fa
     expect(wasRead(h.calls)).toBe(true);
   });
 
-  it("the only functions that can read a stored object are the bounded reader and the two actions tested above, and each action reads only through it", () => {
+  it("the only functions that can read a stored object are the bounded reader and the three actions tested above, and each action reads only through it", () => {
     const lib = readFileSync(new URL("../lib/vault/fileViewing.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
     const fns = [...lib.matchAll(/export async function (\w+)[\s\S]*?(?=\nexport |$)/g)];
     expect(fns.length).toBeGreaterThanOrEqual(5);                            // positive control: the functions were found
     expect(fns.filter((m) => /deps\.openObject\(/.test(m[0])).map((m) => m[1])).toEqual(["readBounded"]);
-    expect(fns.filter((m) => /readBounded\(deps/.test(m[0])).map((m) => m[1]).sort()).toEqual(["allowDocumentFileView", "openDocumentFile"]);
+    expect(fns.filter((m) => /readBounded\(deps/.test(m[0])).map((m) => m[1]).sort()).toEqual(["openDocumentFile"]);
+    // The two approval reads go through one helper, which reads only through the bounded reader.
+    const helper = /async function digestOf\([\s\S]*?\n}\n/.exec(lib)?.[0] ?? "";
+    expect(helper).toMatch(/readBounded\(deps/);
+    expect(fns.filter((m) => /digestOf\(deps/.test(m[0])).map((m) => m[1]).sort()).toEqual(["allowDocumentFileView", "prepareDocumentFileView"]);
     const route = readFileSync(new URL("../api/vault/grants/[action].ts", import.meta.url), "utf8");
     expect((route.match(/\/storage\/v1\/object\//g) ?? []).length).toBe(1);  // one storage read in the route file: the injected `openObject`
     expect(route).not.toMatch(/\.storage\.from\(/);
     expect(readFileSync(new URL("../api/vault/documents.ts", import.meta.url), "utf8")).not.toMatch(/\.storage\b|createClient|storage\/v1/);
+    expect((route.match(/createClient\(/g) ?? []).length).toBe(1);           // one service client in the route file: the injected `serviceRpc`
   });
 });
 
@@ -528,10 +720,10 @@ describe("source of truth", () => {
     expect(mirror.slice(mirror.indexOf(marker))).toBe(body);
   });
 
-  it("the runbook's routine lists name exactly the seventeen routines the migration creates", () => {
+  it("the runbook's routine lists name exactly the twenty-one routines the migration creates", () => {
     const migration = readFileSync(new URL("../db/migrations/0072_20261201_vault_file_viewing.sql", import.meta.url), "utf8");
     const created = [...migration.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1]).sort();
-    expect(created.length).toBe(17);
+    expect(created.length).toBe(21);
     const runbook = readFileSync(new URL("../docs/vault-file-viewing.md", import.meta.url), "utf8");
     for (const marker of ["-- preflight-0072 ", "-- postcheck-0072 "]) {
       const block = runbook.slice(runbook.indexOf(marker), runbook.indexOf("```", runbook.indexOf(marker)));

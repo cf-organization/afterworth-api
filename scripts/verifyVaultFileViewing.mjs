@@ -13,6 +13,12 @@
  * again after the lock), attempt vs release vs approval read as separate audit events, release only
  * under the SAME live approval and digest, and a content mismatch ending the approval.
  *
+ * And the two that followed: the confirmation is a SERVER-HELD reference whose digest is attested before
+ * any dialog (changed bytes are refused at Allow with everything else unchanged; single use; expiry),
+ * and a digest, a content mismatch and a release can be recorded ONLY on the API's server connection —
+ * proven through real role-switched sessions under Supabase-style default privileges — while that
+ * connection can do nothing without a row a person's own session created.
+ *
  * What it does NOT prove: anything about bytes. Computing the digest, the bounded read and the response
  * are the API's (test/vaultFileViewing.test.ts). Nothing here touches a deployed project.
  *
@@ -22,7 +28,7 @@
  * ★ EXITS 2 WITHOUT DOCKER. A runner that cannot execute this fails rather than passing.
  * ★ POSITIVE CONTROLS FIRST: a served open is proven before any refusal is believed.
  *
- * Usage: node scripts/verifyVaultFileViewing.mjs [--keep] [--migration <alternative 0072>] [--mutants]
+ * Usage: node scripts/verifyVaultFileViewing.mjs [--keep] [--migration <alternative 0072>] [--mutants [--shard k/n] [--only <text>]]
  */
 import { readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -60,27 +66,58 @@ if (process.argv.includes('--mutants')) {
     // survived, and it is recorded here as an EQUIVALENT mutant rather than quietly removed.
     ['the open ignores the file version', (s) => s.replace("if not found or a.file_version is distinct from d.file_version then return; end if;", "if not found then return; end if;")],
     ['the open skips the eligibility re-check', (s) => s.replace("if not public.file_view_eligible(a.grant_id) then return; end if;", "")],
-    ['Allow does not compare the version the owner was shown', (s) => s.replace("if v_version is distinct from p_file_version then", "if false then")],
-    ['Allow re-reads nothing after the lock and skips eligibility', (s) => s.replace("or not public.file_view_eligible(p_grant_id) then\n    raise exception 'file_view_not_eligible'", "or false then\n    raise exception 'file_view_not_eligible'")],
-    ['ownership is not part of the binding check (a non-owner may have the file read, and ownership is not asked again after the lock)', (s) => s.replace("-- One answer for \"no such grant\" and \"not yours\", so the call is not an existence oracle.\n  if not found or not public.is_estate_owner(g.estate_id) then", "if not found then")],
-    // NOT a mutant: removing Allow's OWN ownership check (the one before the lock) changes no outcome — the
-    // binding check after the lock refuses the same caller. It exists so a non-owner cannot queue on an
-    // estate's lock. Recorded as an EQUIVALENT mutant for outcomes rather than quietly left out.
-    ['Allow looks at the binding BEFORE the lock and not after', (s) => s.replace("perform public.file_view_take_locks(g.estate_id);\n  -- AFTER the locks: ownership, the five-part binding, eligibility and the version, all asked again.\n  g := public.file_view_check_binding(p_estate_id, p_document_id, p_grantee_user_id, p_grant_id, p_file_version);", "g := public.file_view_check_binding(p_estate_id, p_document_id, p_grantee_user_id, p_grant_id, p_file_version);\n  perform public.file_view_take_locks(g.estate_id);")],
+    ['the binding check does not compare the version the owner was shown', (s) => s.replace("if v_version is distinct from p_file_version then", "if false then")],
+    ['the binding check skips eligibility', (s) => s.replace("or not public.file_view_eligible(p_grant_id) then\n    raise exception 'file_view_not_eligible'", "or false then\n    raise exception 'file_view_not_eligible'")],
+    ['ownership is not part of the binding check (a non-owner may have the file read, and ownership is not asked again after the lock)', (s) => s.replace("-- One answer for \"no such grant\" and \"not yours\", so the call is not an existence oracle.\n  if not found or not public.file_view_owner_is(p_owner_id, g.estate_id) then", "if not found then")],
+    // NOT a mutant: removing the completion's OWN ownership check (the one before the lock) changes no
+    // outcome — the binding check after the lock refuses the same person. It exists so somebody who is not
+    // the owner cannot queue on an estate's lock. Recorded as an EQUIVALENT mutant for outcomes.
+    ['Allow looks at the binding BEFORE the lock and not after', (s) => s.replace("perform public.file_view_take_locks(c.estate_id);\n  -- AFTER the locks: ownership, the five-part binding, eligibility and the version, all asked again.\n  g := public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,\n                                      c.grantee_user_id, c.grant_id, c.file_version);", "g := public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,\n                                      c.grantee_user_id, c.grant_id, c.file_version);\n  perform public.file_view_take_locks(c.estate_id);")],
     ['the confirmation is not bound to the estate', (s) => s.replace("if g.estate_id is distinct from p_estate_id\n     or g.document_id", "if g.document_id")],
     ['the confirmation is not bound to the document', (s) => s.replace("\n     or g.document_id is distinct from p_document_id\n", "\n")],
     ['the confirmation is not bound to the person', (s) => s.replace("\n     or g.grantee_user_id is distinct from p_grantee_user_id then\n    raise exception 'file_view_binding_changed'", " then\n    raise exception 'file_view_binding_changed'")],
     ['claim evidence may be read for an approval', (s) => s.replace("if v_path is null or position('estates/' || g.estate_id::text || '/vault/' in v_path) <> 1 then", "if false then")],
-    ['an approval read is recorded as an open attempt', (s) => s.replace("perform public.write_audit('document.file_view_approval_read'", "perform public.write_audit('document.file_open_attempted'")],
-    ['an approval read is not recorded', (s) => s.replace("perform public.write_audit('document.file_view_approval_read'", "perform public.write_audit('document.file_noted'")],
-    ['the release does not need the SAME approval', (s) => s.replace("if p_approval_id is null or r.approval_id is distinct from p_approval_id then return false; end if;", "")],
-    ['the release does not compare the digest', (s) => s.replace("if r.content_sha256 is distinct from p_content_sha256 then\n      perform", "if false then\n      perform")],
-    ['the release ignores the file version asked about', (s) => s.replace("if not found or r.file_version is distinct from p_file_version then return false; end if;", "if not found then return false; end if;")],
-    ['a content mismatch refuses but does not end the approval', (s) => s.replace("where id = r.approval_id and ended_at is null\n      returning id into v_id;", "where false\n      returning id into v_id;\n      v_id := r.approval_id;")],
-    ['a content mismatch is not audited', (s) => s.replace("perform public.write_audit('document.file_open_content_mismatch'", "perform public.write_audit('document.file_noted'")],
-    ['a release is not recorded', (s) => s.replace("perform public.write_audit('document.file_open_released'", "perform public.write_audit('document.file_noted'")],
-    ['an owner may be released under an approval id', (s) => s.replace("elsif p_approval_id is not null then\n    return false;", "elsif false then\n    return false;")],
-    ['the attempt does not say which approval it is under', (s) => s.replace("r.content_sha256, v_max, r.approval_id, v_size;", "r.content_sha256, v_max, null::uuid, v_size;")],
+    ['the first approval read is recorded as an open attempt', (s) => s.replace("perform public.write_audit('document.file_view_approval_read'", "perform public.write_audit('document.file_open_attempted'")],
+    ['the first approval read is not recorded', (s) => s.replace("perform public.write_audit('document.file_view_approval_read'", "perform public.write_audit('document.file_noted'")],
+    ['the second approval read (at Allow) is not recorded', (s) => s.replace("'file_version', c.file_version, 'confirmation_id', c.id, 'phase', 'allow',", "'file_version', c.file_version, 'confirmation_id', c.id, 'phase', 'none',")],
+    // ── the confirmation reference ──
+    ['Allow does not compare the bytes read now with the bytes digested before the dialog', (s) => s.replace("if p_content_sha256 is distinct from c.content_sha256 then\n    update", "if false then\n    update")],
+    ['changed bytes do not spend the reference', (s) => s.replace("set used_at = clock_timestamp(), outcome = 'content_changed' where id = c.id;", "set used_at = null where id = c.id;")],
+    ['changed bytes are not audited', (s) => s.replace("perform public.file_view_audit(c.requested_by_user_id, 'document.file_view_confirmation_content_changed'", "perform public.file_view_audit(c.requested_by_user_id, 'document.file_noted'")],
+    ['a spent reference can be completed again', (s) => s.replace("if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then", "if not found or c.attested_at is null or c.expires_at <= clock_timestamp() then")],
+    ['a spent reference still passes the Allow gate', (s) => s.replace("\n     or c.used_at is not null or c.expires_at <= clock_timestamp() then\n    raise exception 'file_view_confirmation_invalid'", "\n     or c.expires_at <= clock_timestamp() then\n    raise exception 'file_view_confirmation_invalid'")],
+    ['an approval does not spend its reference', (s) => s.replace("set used_at = clock_timestamp(), outcome = 'allowed' where id = c.id;", "set used_at = null where id = c.id;")],
+    ['an expired reference can be completed', (s) => s.replace("if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then", "if not found or c.attested_at is null or c.used_at is not null then")],
+    ['an expired reference passes the Allow gate', (s) => s.replace("\n     or c.used_at is not null or c.expires_at <= clock_timestamp() then\n    raise exception 'file_view_confirmation_invalid'", "\n     or c.used_at is not null then\n    raise exception 'file_view_confirmation_invalid'")],
+    ['an expired reference can be attested', (s) => s.replace("if not found or c.used_at is not null or c.attested_at is not null or c.expires_at <= clock_timestamp() then", "if not found or c.used_at is not null or c.attested_at is not null then")],
+    ['a reference lasts ten days', (s) => s.replace("clock_timestamp() + interval '10 minutes'", "clock_timestamp() + interval '10 days'")],
+    ['an unattested confirmation can be completed', (s) => s.replace("if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then", "if not found or c.used_at is not null or c.expires_at <= clock_timestamp() then")],
+    ['an unattested confirmation passes the Allow gate', (s) => s.replace("or c.requested_by_user_id is distinct from v_uid or c.attested_at is null\n", "or c.requested_by_user_id is distinct from v_uid\n")],
+    ['a reference passes the Allow gate for somebody who did not ask for it', (s) => s.replace("if not found or c.requested_by_user_id is distinct from v_uid or c.attested_at is null\n", "if not found or c.attested_at is null\n")],
+    ['a digest can be attested twice', (s) => s.replace("if not found or c.used_at is not null or c.attested_at is not null or c.expires_at <= clock_timestamp() then", "if not found or c.used_at is not null or c.expires_at <= clock_timestamp() then")],
+    // ── who may attest, and on whose authority ──
+    ['a signed-in client may attest a digest', (s) => s.replace("revoke execute on function public.attest_document_file_view_confirmation(uuid, text) from public, anon, authenticated;", "revoke execute on function public.attest_document_file_view_confirmation(uuid, text) from public, anon;")],
+    ['a signed-in client may complete an Allow with a digest of their choosing', (s) => s.replace("revoke execute on function public.complete_document_file_view_allow(uuid, text) from public, anon, authenticated;", "revoke execute on function public.complete_document_file_view_allow(uuid, text) from public, anon;")],
+    ['a signed-in client may record a release or a content mismatch', (s) => s.replace("revoke execute on function public.release_document_file_open(uuid, text) from public, anon, authenticated;", "revoke execute on function public.release_document_file_open(uuid, text) from public, anon;")],
+    ['the server connection may open a confirmation by itself', (s) => s.replace("revoke execute on function public.begin_document_file_view_confirmation(uuid, uuid, uuid, uuid, integer) from public, anon, service_role;", "revoke execute on function public.begin_document_file_view_confirmation(uuid, uuid, uuid, uuid, integer) from public, anon;")],
+    ['the server connection may authorize an open by itself', (s) => s.replace("revoke execute on function public.authorize_document_file_open(uuid) from public, anon, service_role;", "revoke execute on function public.authorize_document_file_open(uuid) from public, anon;")],
+    ['the attestation does not ask about the person who requested the confirmation', (s) => s.replace("  perform public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,\n                                         c.grantee_user_id, c.grant_id, c.file_version);\n", "")],
+    ['asking whether a NAMED person owns an estate always says yes', (s) => s.replace("select p_user_id is not null and exists (", "select p_user_id is not null or exists (")],
+    ['events attested by the API are recorded against nobody', (s) => s.replace("values (p_actor, p_estate, p_action, 'documents', p_target,", "values (null, p_estate, p_action, 'documents', p_target,")],
+    ['clients may read the confirmations table', (s) => s.replace("revoke all on table public.document_file_view_confirmations from public, anon, authenticated, service_role;", "")],
+    ['clients may read the attempts table', (s) => s.replace("revoke all on table public.document_file_open_attempts from public, anon, authenticated, service_role;", "")],
+    ['the internal resolver is callable by clients', (s) => s.replace("revoke execute on function public.file_open_resolve(uuid, uuid) from public, anon, authenticated, service_role;", "")],
+    // ── attempt and release ──
+    ['the release does not need the SAME approval', (s) => s.replace("\n     or r.approval_id is distinct from t.approval_id then", " then")],
+    ['the release does not compare the digest', (s) => s.replace("if r.opener = 'grantee' and r.content_sha256 is distinct from p_content_sha256 then", "if false then")],
+    ['the release ignores the file version the attempt was for', (s) => s.replace("if not found or r.file_version is distinct from t.file_version\n", "if not found\n")],
+    ['an attempt can be released twice', (s) => s.replace("if not found or t.resolved_at is not null or t.expires_at <= clock_timestamp() then", "if not found or t.expires_at <= clock_timestamp() then")],
+    ['an expired attempt can be released', (s) => s.replace("if not found or t.resolved_at is not null or t.expires_at <= clock_timestamp() then", "if not found or t.resolved_at is not null then")],
+    ['the release decides for whoever first authorized ANY open of the document, not the person on the attempt', (s) => s.replace("select * into r from public.file_open_resolve(t.caller_user_id, t.document_id);", "select * into r from public.file_open_resolve((select x.caller_user_id from public.document_file_open_attempts x where x.document_id = t.document_id order by x.created_at limit 1), t.document_id);")],
+    ['a content mismatch refuses but does not end the approval', (s) => s.replace("where id = r.approval_id and ended_at is null\n    returning id into v_id;", "where false\n    returning id into v_id;\n    v_id := r.approval_id;")],
+    ['a content mismatch is not audited', (s) => s.replace("perform public.file_view_audit(t.caller_user_id, 'document.file_open_content_mismatch'", "perform public.file_view_audit(t.caller_user_id, 'document.file_noted'")],
+    ['a release is not recorded', (s) => s.replace("perform public.file_view_audit(t.caller_user_id, 'document.file_open_released'", "perform public.file_view_audit(t.caller_user_id, 'document.file_noted'")],
+    ['the attempt does not say which approval it is under', (s) => s.replace("r.content_sha256, v_max, r.approval_id, v_size, v_id;", "r.content_sha256, v_max, null::uuid, v_size, v_id;")],
     ['an open attempt substitutes the document row size when storage has none', (s) => s.replace("from storage.objects o where o.bucket_id = 'documents' and o.name = r.storage_path;", "from storage.objects o where o.bucket_id = 'documents' and o.name = r.storage_path;\n  v_size := coalesce(v_size, r.size_bytes);")],
     ['an approval read invents a size when storage has none', (s) => s.replace("from storage.objects o where o.bucket_id = 'documents' and o.name = v_path;", "from storage.objects o where o.bucket_id = 'documents' and o.name = v_path;\n  v_size := coalesce(v_size, 1024);")],
     ['the isolation guard is removed', (s) => s.replace("if current_setting('transaction_isolation') <> 'read committed' then", "if false then")],
@@ -90,10 +127,19 @@ if (process.argv.includes('--mutants')) {
     ['a new approval can be recorded after the estate is released', (s) => s.replace("if public.release_condition_satisfied(\n          'after_verified_death', null, 'standard', public.estate_lifecycle_state(g.estate_id))\n     or not public.file_view_eligible(p_grant_id) then", "if not public.file_view_eligible(p_grant_id) then")],
     ['an open attempt is not recorded', (s) => s.replace("perform public.write_audit('document.file_open_attempted', 'documents', p_document_id", "perform public.write_audit('document.file_noted', 'documents', p_document_id")],
   ];
+  // --shard k/n runs every n-th mutant starting at k (1-based), so the set can be run as n parallel processes.
+  const shardArg = process.argv.indexOf('--shard');
+  const [shardK, shardN] = shardArg >= 0 ? (process.argv[shardArg + 1] ?? '').split('/').map(Number) : [1, 1];
+  if (!(Number.isInteger(shardK) && Number.isInteger(shardN) && shardN >= 1 && shardK >= 1 && shardK <= shardN)) { console.error('REFUSED — --shard expects k/n with 1 <= k <= n'); process.exit(2); }
+  // --only <text> runs just the mutants whose name contains the text.
+  const onlyArg = process.argv.indexOf('--only');
+  const only = onlyArg >= 0 ? (process.argv[onlyArg + 1] ?? '') : '';
+  const SELECTED = MUTANTS.filter((m, i) => i % shardN === shardK - 1 && m[0].includes(only));
+  if (SELECTED.length === 0) { console.error('REFUSED — no mutant selected'); process.exit(2); }
   const dir = mkdtempSync(join(tmpdir(), 'aw-0072-mutants-'));
   let survived = 0, broken = 0;
   try {
-    for (const [name, mutate] of MUTANTS) {
+    for (const [name, mutate] of SELECTED) {
       const out = mutate(src);
       if (out === src) { broken += 1; say(`  FAIL mutant did not apply: ${name}`); continue; }
       const p = join(dir, 'mutant.sql'); writeFileSync(p, out);
@@ -103,7 +149,7 @@ if (process.argv.includes('--mutants')) {
       else { survived += 1; say(`  SURVIVED ${name} (exit ${r.status})\n${(r.stderr || '').slice(0, 400)}`); }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  say(`\nmutants: ${MUTANTS.length} · killed ${MUTANTS.length - survived - broken} · survived ${survived} · not applied ${broken}`);
+  say(`\nmutants: ${SELECTED.length}${shardN > 1 ? ` (shard ${shardK}/${shardN} of ${MUTANTS.length})` : ''} · killed ${SELECTED.length - survived - broken} · survived ${survived} · not applied ${broken}`);
   process.exit(survived + broken === 0 ? 0 : 1);
 }
 
@@ -145,23 +191,44 @@ const open = (uid, d) => { const r = run(uid, `select opener || ':' || file_vers
 /** What the owner's confirmation names for this grant AS IT STANDS NOW (read as postgres), unless a test overrides a part of it. */
 const bindingOf = (g, over = {}) => { const r = run(null, `select estate_id, coalesce(document_id::text, ''), grantee_user_id from public.access_grants where id = '${g}'`); const [estate, doc, person] = r.ok && r.rows[0] ? r.rows[0] : [ESTATE, '', U(999)]; return { estate, doc: doc || DOC1, person, ...over }; };
 const bindArgs = (g, version, b) => `'${b.estate}', '${b.doc}', '${b.person}', '${g}', ${version}`;
-const allowSql = (g, version, sha = SHA('a'), over = {}) => `select public.allow_document_file_view(${bindArgs(g, version, bindingOf(g, over))}, ${lit(sha)})`;
-const allow = (uid, g, version, sha = SHA('a'), pre = '', over = {}) => { const r = run(uid, allowSql(g, version, sha, over), pre); return r.ok ? r.rows[0][0] : `refused:${r.err}`; };
-/** The gate for the server's approval read: `path|stored size|ceiling|already allowed`, or the refusal. */
-const approvalRead = (uid, g, version, over = {}) => { const r = run(uid, `select coalesce(storage_path, '-') || '|' || coalesce(stored_size_bytes::text, '-') || '|' || coalesce(max_upload_bytes::text, '-') || '|' || already_allowed from public.authorize_document_file_approval_read(${bindArgs(g, version, bindingOf(g, over))})`); return r.ok ? (r.rows[0]?.[0] ?? 'no_row') : `refused:${r.err}`; };
-/** An attempt: `opener:version:approval id:stored size` (the approval the attempt was authorized under), or the refusal. */
-const attempt = (uid, d) => { const r = run(uid, `select opener || ':' || file_version || ':' || coalesce(approval_id::text, '-') || ':' || coalesce(stored_size_bytes::text, '-') from public.authorize_document_file_open('${d}')`); return r.ok ? (r.rows[0]?.[0] ?? 'no_row') : `refused:${r.err}`; };
-const release = (uid, d, v, approval, sha) => { const r = run(uid, `select public.release_document_file_open('${d}', ${v}, ${approval ? lit(approval) : 'null'}, ${lit(sha)})`); return r.ok ? r.rows[0][0] : `refused:${r.err}`; };
+const SVC = 'set role service_role;';
+/** One statement on the API's server connection: no signed-in person, the service role. */
+const svc = (sql, pre = '') => run(null, sql, `${SVC}\n${pre}`);
+const isRef = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v ?? '');
+/** The owner asks to see the confirmation: `reference|path|stored size|ceiling|already allowed`, or the refusal. */
+const begin = (uid, g, version, over = {}) => { const r = run(uid, `select coalesce(confirmation_id::text, '-') || '|' || coalesce(storage_path, '-') || '|' || coalesce(stored_size_bytes::text, '-') || '|' || coalesce(max_upload_bytes::text, '-') || '|' || already_allowed from public.begin_document_file_view_confirmation(${bindArgs(g, version, bindingOf(g, over))})`); return r.ok ? (r.rows[0]?.[0] ?? 'no_row') : `refused:${r.err}`; };
+const attestSql = (ref, sha) => `select public.attest_document_file_view_confirmation(${lit(ref)}, ${lit(sha)})`;
+const attest = (ref, sha) => { const r = svc(attestSql(ref, sha)); return r.ok ? r.rows[0][0] : `refused:${r.err}`; };
+/** The owner pressed Allow: `path|stored size|ceiling|already allowed`, or the refusal. */
+const gateSql = (ref) => `select coalesce(storage_path, '-') || '|' || coalesce(stored_size_bytes::text, '-') || '|' || coalesce(max_upload_bytes::text, '-') || '|' || already_allowed from public.authorize_document_file_view_allow(${lit(ref)})`;
+const gate = (uid, ref) => { const r = run(uid, gateSql(ref)); return r.ok ? (r.rows[0]?.[0] ?? 'no_row') : `refused:${r.err}`; };
+const completeSql = (ref, sha) => `select public.complete_document_file_view_allow(${lit(ref)}, ${lit(sha)})`;
+const complete = (ref, sha, pre = '') => { const r = svc(completeSql(ref, sha), pre); return r.ok ? r.rows[0][0] : `refused:${r.err}`; };
+/** BEFORE THE DIALOG, the way the API does it: the owner's session opens the confirmation, the server connection attests the digest. Returns the reference, `already_allowed`, or the refusal. */
+const prepare = (uid, g, version, sha = SHA('a'), over = {}) => { const b = begin(uid, g, version, over); if (b.startsWith('refused:')) return b; const [ref, , , , already] = b.split('|'); if (already === 'true') return 'already_allowed'; const a = attest(ref, sha); return a === 't' ? ref : a; };
+/** THE WHOLE LEGITIMATE PATH: prepare (digest `sha`), then Allow with the bytes hashing to `shaAtAllow` (the same, unless a test changes the bytes in between). */
+const allow = (uid, g, version, sha = SHA('a'), over = {}, shaAtAllow = sha) => { const ref = prepare(uid, g, version, sha, over); if (!isRef(ref)) return ref; const gt = gate(uid, ref); if (gt.startsWith('refused:')) return gt; if (gt.endsWith('|true')) return 'already_allowed'; return complete(ref, shaAtAllow); };
+/** The gate for the server's FIRST approval read: `path|stored size|ceiling|already allowed`, or the refusal. */
+const approvalRead = (uid, g, version, over = {}) => { const b = begin(uid, g, version, over); return b.startsWith('refused:') ? b : b.split('|').slice(1).join('|'); };
+/** An attempt: `opener:version:approval id:stored size` (the approval the attempt was authorized under), or the refusal. Its id is kept in `lastAttempt`. */
+let lastAttempt = null;
+const attempt = (uid, d) => { const r = run(uid, `select opener || ':' || file_version || ':' || coalesce(approval_id::text, '-') || ':' || coalesce(stored_size_bytes::text, '-') || '|' || attempt_id from public.authorize_document_file_open('${d}')`); if (!r.ok) { lastAttempt = null; return `refused:${r.err}`; } const [shape, id] = (r.rows[0]?.[0] ?? 'no_row|').split('|'); lastAttempt = id || null; return shape; };
+/** Authorize an open as this person and return the attempt's id (null when refused). */
+const attemptId = (uid, d) => { attempt(uid, d); return lastAttempt; };
+const releaseSql = (id, sha) => `select public.release_document_file_open(${id ? lit(id) : 'null'}, ${lit(sha)})`;
+/** The last look, stated on the API's server connection: THIS attempt, and the digest of the buffer held. */
+const release = (id, sha) => { const r = svc(releaseSql(id, sha)); return r.ok ? r.rows[0][0] : `refused:${r.err}`; };
 const liveApproval = (uid, d) => { const r = run(null, `select id || '|' || content_sha256 from public.document_file_view_approvals where grantee_user_id = '${uid}' and document_id = '${d}' and ended_at is null`); return r.ok && r.rows[0] ? r.rows[0][0].split('|') : [null, SHA('0')]; };
 const turnOff = (uid, g) => { const r = run(uid, `select public.turn_off_document_file_view('${g}')`); return r.ok ? r.rows[0][0] : `refused:${r.err}`; };
-/** The last look, asked the way a correct server asks it: under the caller's live approval (if any) and with that approval's digest. */
-const confirm = (uid, d, v) => { const [id, sha] = liveApproval(uid, d); return release(uid, d, v, id, sha); };
+/** A whole open asked the way a correct server asks it: authorize as the person, then release THAT attempt with the live approval's digest. 'f' when the person is refused at the door. */
+const confirm = (uid, d) => { const id = attemptId(uid, d); if (id === null) return 'f'; return release(id, liveApproval(uid, d)[1]); };
 const sees = (uid, d) => { const r = run(uid, `select count(*) from public.documents where id = '${d}'`); return r.ok ? r.rows[0][0] : `refused:${r.err}`; };
 const hints = (uid) => { const r = run(uid, `select coalesce(string_agg(document_id::text, ',' order by document_id::text), '') from public.document_file_view_hints('${ESTATE}')`); return r.ok ? (r.rows[0]?.[0] ?? '') : `refused:${r.err}`; };   // an empty answer prints an empty line, which the row reader drops
 const live = (g) => q(`select count(*) from public.document_file_view_approvals where grant_id = '${g}' and ended_at is null`);
 const endedWhy = (g) => q(`select coalesce(string_agg(ended_reason, ',' order by ended_at), '') from public.document_file_view_approvals where grant_id = '${g}' and ended_at is not null`);
 const version = (d) => q(`select file_version from public.documents where id = '${d}'`);
 const audits = (action) => Number(q(`select count(*) from public.audit_logs where action = ${lit(action)}`));
+const lastAudit = (action) => q(`select coalesce(actor_id::text, '-') || '|' || coalesce(metadata->>'attested_by', '-') from public.audit_logs where action = ${lit(action)} order by id desc limit 1`);
 const asOwner = (sql, pre = '') => run(OWNER, sql, pre);
 const refusals = new Set();
 const isRefused = (answer) => { if (typeof answer === 'string' && answer.startsWith('refused:')) { refusals.add(answer.slice(8)); return answer === `refused:${REFUSED}`; } return false; };
@@ -174,6 +241,8 @@ const putObject = (path) => must(psql(`insert into storage.objects (bucket_id, n
 
 /** Back to the same starting state: every approval, grant, document and lifecycle row re-created. */
 const reset = () => must(psql(`
+  delete from public.document_file_open_attempts;
+  delete from public.document_file_view_confirmations;
   delete from public.document_file_view_approvals;
   delete from public.access_grants where estate_id in ('${ESTATE}', '${ESTATE2}');
   delete from public.storage_deletion_outbox where estate_id in ('${ESTATE}', '${ESTATE2}');
@@ -220,7 +289,11 @@ try {
     insert into storage.buckets (id, name) values ('documents', 'documents') on conflict do nothing;
     create or replace function auth.uid() returns uuid language sql stable as $fn$ select nullif(current_setting('app.uid', true), '')::uuid $fn$;
     grant select, insert, update, delete on storage.objects to service_role;
-    alter role service_role bypassrls;`), 'verification overrides');
+    alter role service_role bypassrls;
+    -- ★ AS ON A HOSTED PROJECT: every new function and table in public is handed to the three API roles
+    --   by default. 0072's own revokes are therefore what keeps a client out — and are what is tested.
+    alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
+    alter default privileges in schema public grant all on tables to anon, authenticated, service_role;`), 'verification overrides');
   for (const [id, email] of [[OWNER, 'owner'], [RILEY, 'riley'], [SAM, 'sam'], [CAT, 'cat'], [LOWER, 'lower'], [PRO, 'pro'], [STRANGER, 'stranger'], [OTHER_OWNER, 'other-owner'], [BOTH, 'both']])
     must(psql(`insert into auth.users (id, email, email_confirmed_at) values ('${id}', '${email}@example.test', now()) on conflict do nothing;`), 'user');
   must(psql(`insert into public.estates (id, owner_id, name) values ('${ESTATE}', '${OWNER}', 'Oak Grove Estate'), ('${ESTATE2}', '${OTHER_OWNER}', 'Birch Lane Estate');
@@ -236,10 +309,11 @@ try {
   const pre = firstRow(runbookSql('preflight-0072')).split('|');
   check(pre[0] === '0' && pre[1] === '0' && pre[2] === 'read committed', `the runbook preflight, before applying: nothing missing, nothing applied, read committed (${pre.slice(0, 3).join(' | ')})`);
   // On the database as it is BEFORE 0072, the routines an open or an Allow must pass through do not exist.
-  const before = [`select * from public.authorize_document_file_open('${D(1)}')`, `select * from public.document_file_view_state('${D(1)}')`,
-    `select * from public.authorize_document_file_approval_read('${ESTATE}', '${D(1)}', '${RILEY}', '${G(1)}', 1)`, `select public.release_document_file_open('${D(1)}', 1, null, ${lit(SHA('a'))})`,
-    `select public.allow_document_file_view('${ESTATE}', '${D(1)}', '${RILEY}', '${G(1)}', 1, ${lit(SHA('a'))})`].map((sql) => run(OWNER, sql));
-  check(before.length === 5 && before.every((r) => !r.ok && /does not exist/.test(r.err)), 'before 0072: an owner calling the open, the release, the approval read, Allow or the panel state gets "does not exist" — there is nothing to authorize a read');
+  const NOREF = D(998);
+  const before = [...[`select * from public.authorize_document_file_open('${D(1)}')`, `select * from public.document_file_view_state('${D(1)}')`,
+    `select * from public.begin_document_file_view_confirmation('${ESTATE}', '${D(1)}', '${RILEY}', '${G(1)}', 1)`, gateSql(NOREF)].map((sql) => run(OWNER, sql)),
+    ...[attestSql(NOREF, SHA('a')), completeSql(NOREF, SHA('a')), releaseSql(NOREF, SHA('a'))].map((sql) => svc(sql))];
+  check(before.length === 7 && before.every((r) => !r.ok && /does not exist/.test(r.err)), 'before 0072: the open, the panel state, the confirmation and the Allow gate (as an owner), and the attest, the completion and the release (on the server connection) all get "does not exist" — there is nothing to authorize a read');
   const sql0072 = readFileSync(M0072, 'utf8');
   must(exec(['-1'], sql0072), '0072 on the bootstrap WITHOUT 0070, as one transaction');
   check(version(OLDDOC) === '1', 'a document that existed before 0072 is file version 1');
@@ -248,7 +322,7 @@ try {
   const d1 = defs();
   must(exec(['-1'], sql0072), '0072 a second time, after 0070');
   check(defs() === d1, 're-applying 0072 changes no routine definition');
-  const ROUTINES = ['documents_file_version', 'document_file_view_approvals_guard', 'file_view_take_locks', 'file_view_eligible', 'file_view_end_ineligible', 'documents_file_view_rule', 'access_grants_file_view_rule', 'estate_lifecycle_file_view_rule', 'allow_document_file_view', 'turn_off_document_file_view', 'file_open_resolve', 'authorize_document_file_open', 'release_document_file_open', 'file_view_check_binding', 'authorize_document_file_approval_read', 'document_file_view_hints', 'document_file_view_state'];
+  const ROUTINES = ['documents_file_version', 'document_file_view_approvals_guard', 'file_view_take_locks', 'file_view_eligible', 'file_view_end_ineligible', 'documents_file_view_rule', 'access_grants_file_view_rule', 'estate_lifecycle_file_view_rule', 'file_view_owner_is', 'file_view_audit', 'file_view_check_binding', 'begin_document_file_view_confirmation', 'attest_document_file_view_confirmation', 'authorize_document_file_view_allow', 'complete_document_file_view_allow', 'turn_off_document_file_view', 'file_open_resolve', 'authorize_document_file_open', 'release_document_file_open', 'document_file_view_hints', 'document_file_view_state'];
   check(q(`select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname in (${ROUTINES.map(lit).join(',')})`) === String(ROUTINES.length), `all ${ROUTINES.length} routines exist, once each`);
   check(q(`select count(*) from pg_trigger where not tgisinternal and tgname in ('documents_file_version', 'documents_file_view_rule', 'access_grants_file_view_rule', 'estate_lifecycle_file_view_rule', 'document_file_view_approvals_guard')`) === '5', 'all five triggers exist');
   must(psql(`delete from public.documents where id = '${OLDDOC}';`), 'tidy');
@@ -273,16 +347,17 @@ try {
   check(isRefused(open(OWNER, D(999))), 'a document that does not exist is the same refusal');
   check(allow(RILEY, G_R1, 1) === 'refused:not_estate_owner' && allow(STRANGER, G_S1, 1) === 'refused:not_estate_owner' && allow(OWNER, G(999), 1) === 'refused:not_estate_owner' && live(G_S1) === '0',
     'only the estate owner may allow — the grantee, a stranger and an unknown grant get one identical answer, and nothing is recorded');
-  check(allow(OWNER, G_S1, 1, 'not-a-digest') === 'refused:invalid_request' && live(G_S1) === '0', 'a malformed digest is refused and records nothing');
+  check(allow(OWNER, G_S1, 1, 'not-a-digest') === 'refused:invalid_request' && live(G_S1) === '0', 'a malformed digest cannot be attested, and nothing is recorded');
   check(allow(OWNER, G_R1, 1, SHA('b')) === 'already_allowed' && open(RILEY, DOC1) === `grantee:1:${SHA('a')}`, 'allowing twice keeps the one approval, and its original digest');
 
   // ══ 7–10 · replacement, turning off, re-checking ══
   say('\n── 7–10 · a replaced file, turning it off, and the second open ──');
   putObject(vault(DOC1, 'r1'));
+  const pending7 = attemptId(RILEY, DOC1);   // an open authorized under version 1, still pending when the file is replaced
   const replaced = asOwner(`select public.replace_vault_document('${DOC1}', ${lit(vault(DOC1, 'r1'))})`);
   check(replaced.ok && version(DOC1) === '2', `case 7 — the owner replaces the file through the real routine: the document is now version 2 (${replaced.ok ? 'ok' : replaced.err})`);
   check(isRefused(open(RILEY, DOC1)) && endedWhy(G_R1) === 'file_replaced' && sees(RILEY, DOC1) === '1', '  …Riley is refused, the approval ended as file_replaced, and her details are unchanged');
-  check(confirm(RILEY, DOC1, 1) === 'f', '  …the second look for the old version answers no');
+  check(pending7 !== null && release(pending7, SHA('a')) === 'f', '  …the last look for the open that was pending under the old version answers no');
   check(allow(OWNER, G_R1, 2, SHA('c')) === 'allowed' && open(RILEY, DOC1) === `grantee:2:${SHA('c')}`, 'case 8 — the owner allows version 2, and Riley opens version 2');
   const grantBefore = q(`select md5(g::text) from public.access_grants g where id = '${G_R1}'`);
   check(turnOff(RILEY, G_R1) === 'refused:not_estate_owner' && live(G_R1) === '1', 'only the owner may turn it off');
@@ -350,11 +425,12 @@ try {
   check(allow(OWNER, G_R1, 1) === 'refused:file_view_file_changed' && live(G_R1) === '0' && isRefused(open(RILEY, DOC1)), 'case 19 — the owner confirms for version 1 after the file became version 2: nothing recorded, told the file changed');
   check(allow(OWNER, G_R1, 2) === 'allowed' && open(RILEY, DOC1).startsWith('grantee:2'), 'case 20 — the owner confirms for version 2: served');
   reset(); allow(OWNER, G_R1, 1); putObject(vault(DOC1, 'r3'));
-  const authorised = open(RILEY, DOC1);
-  check(authorised.startsWith('grantee:1') && confirm(RILEY, DOC1, 1) === 't', 'positive control: an authorized open, and its second look, both say yes');
+  check(confirm(RILEY, DOC1) === 't', 'positive control: an authorized open, and its last look, both say yes');
+  const pending21 = attemptId(RILEY, DOC1), pendingOwner21 = attemptId(OWNER, DOC1);
   must(psql(`select set_config('app.uid', '${OWNER}', false); select public.replace_vault_document('${DOC1}', ${lit(vault(DOC1, 'r3'))});`), 'replace between authorization and sending');
-  check(confirm(RILEY, DOC1, 1) === 'f', 'case 21 — replaced after authorization, before any byte: the second look says no');
-  check(isRefused(open(RILEY, DOC1)) && confirm(RILEY, DOC1, 2) === 'f', 'cases 22–23 — every new request is refused until the owner approves version 2 (the second look for version 2 says no as well)');
+  check(pending21 !== null && release(pending21, SHA('a')) === 'f', 'case 21 — replaced after authorization, before any byte: the last look says no');
+  check(pendingOwner21 !== null && release(pendingOwner21, SHA('a')) === 'f', '  …for the OWNER\'s pending open as well: an attempt is for one file version, and is not released for another');
+  check(isRefused(open(RILEY, DOC1)) && confirm(RILEY, DOC1) === 'f', 'cases 22–23 — every new request is refused until the owner approves version 2');
 
   // ══ 24–28 · revoking, and the display hint ══
   say('\n── 24–28 · revoking the document grant, and the display hint ──');
@@ -395,49 +471,120 @@ try {
   for (const [what, over] of wrong) {
     const n = audits('document.file_view_approval_read');
     check(approvalRead(OWNER, G_R1, 1, over) === 'refused:file_view_binding_changed' && audits('document.file_view_approval_read') === n, `the approval read is refused when the confirmation names ${what}: nothing is authorized, nothing recorded`);
-    check(allow(OWNER, G_R1, 1, SHA('a'), '', over) === 'refused:file_view_binding_changed' && live(G_R1) === '0', `Allow is refused when the confirmation names ${what}: nothing is approved`);
+    check(allow(OWNER, G_R1, 1, SHA('a'), over) === 'refused:file_view_binding_changed' && live(G_R1) === '0', `Allow is refused when the confirmation names ${what}: nothing is approved`);
   }
   check(approvalRead(OWNER, G_R1, 2) === 'refused:file_view_file_changed' && approvalRead(OWNER, G_LOW, 1) === 'refused:file_view_not_eligible', 'the approval read is refused for another version, and for a grant that is not eligible');
   check(approvalRead(RILEY, G_R1, 1) === 'refused:not_estate_owner' && approvalRead(OTHER_OWNER, G_R1, 1) === 'refused:not_estate_owner' && approvalRead(OWNER, G(999), 1) === 'refused:not_estate_owner', 'only the estate owner may have the file read for an approval (a missing grant is the same answer)');
   check(q(`select public.file_view_eligible('${G_EV}')`) === 't' && approvalRead(OWNER, G_EV, 1) === 'refused:file_view_not_eligible' && allow(OWNER, G_EV, 1) === 'refused:file_view_not_eligible', 'claim evidence is never read for an approval, nor approved, through this door — even on an otherwise eligible grant');
-  // ★ the binding changes WHILE the confirmation is open: the grant is re-bound to another person
-  const shown = bindingOf(G_R1);
+  // ★ the binding changes WHILE the confirmation is open: the reference was issued, then the grant is re-bound
+  const refShown = prepare(OWNER, G_R1, 1), refShown2 = prepare(OWNER, G_R1, 1);
+  check(isRef(refShown) && isRef(refShown2) && gate(OWNER, refShown).endsWith('|false'), 'precondition: two confirmations were prepared for Riley, and the first passes the Allow gate while nothing has changed');
   must(psql(`update public.access_grants set grantee_user_id = '${STRANGER}' where id = '${G_R1}';`), 're-bind the grant while the confirmation is open');
   check(q(`select public.file_view_eligible('${G_R1}')`) === 't', 'precondition: the re-bound grant is itself still eligible (so only the binding can refuse it)');
-  check(allow(OWNER, G_R1, 1, SHA('a'), '', shown) === 'refused:file_view_binding_changed' && q(`select count(*) from public.document_file_view_approvals`) === '0' && isRefused(open(STRANGER, DOC1)) && isRefused(open(RILEY, DOC1)),
-    '★ the grant was re-bound to another person during the confirmation: refused — nobody is approved, neither the person shown nor the person it now names');
-  check(allow(OWNER, G_R1, 1) === 'allowed' && allow(OWNER, G_S1, 1, SHA('b')) === 'allowed', 'positive control: a confirmation that names what is there now is recorded');
+  check(gate(OWNER, refShown2) === 'refused:file_view_binding_changed' && complete(refShown, SHA('a')) === 'refused:file_view_binding_changed' && q(`select count(*) from public.document_file_view_approvals`) === '0' && isRefused(open(STRANGER, DOC1)) && isRefused(open(RILEY, DOC1)),
+    '★ the grant was re-bound to another person during the confirmation: the Allow gate refuses, and so does the completion for a reference that had already passed the gate — nobody is approved, neither the person shown nor the person it now names');
+  must(psql(`update public.access_grants set grantee_user_id = '${RILEY}' where id = '${G_R1}';`), 'the grant is Riley\'s again');
+  check(complete(refShown, SHA('a')) === 'allowed' && allow(OWNER, G_S1, 1, SHA('b')) === 'allowed', 'positive control: with the binding as it was shown again, the SAME reference is honoured — and a fresh confirmation for another person is recorded');
   check(q(`select count(*) from public.audit_logs where action = 'document.file_view_allowed' and metadata->>'content_sha256' = ${lit(SHA('b'))}`) === '1', '  …and the approval\'s audit record carries the digest it was given for');
   check(approvalRead(OWNER, G_S1, 1) === '-|-|-|true', 'an approval read for a person already allowed authorizes no read at all');
 
+  // ══ the confirmation reference: bytes are bound BEFORE the dialog ══
+  say('\n── the confirmation reference: the digest is established before the dialog, and changed bytes are refused at Allow ──');
+  reset(); putObject(vault(DOC1));
+  const cc0 = audits('document.file_view_confirmation_content_changed'), al0 = audits('document.file_view_allowed');
+  const refA = prepare(OWNER, G_R1, 1, SHA('a'));
+  check(isRef(refA) && q(`select content_sha256 || '|' || (attested_at is not null) || '|' || (used_at is null) || '|' || requested_by_user_id from public.document_file_view_confirmations where id = '${refA}'`) === `${SHA('a')}|true|true|${OWNER}`,
+    'positive control: preparing a confirmation records the digest the server read, against the person who asked — before any Allow');
+  check(q(`select count(*) from public.document_file_view_approvals`) === '0' && isRefused(open(RILEY, DOC1)), '  …and approves nothing: Riley cannot open the file on the strength of a prepared confirmation');
+  const sameEverything = q(`select storage_path || '|' || file_version from public.documents where id = '${DOC1}'`);
+  check(complete(refA, SHA('b')) === 'content_changed' && q(`select storage_path || '|' || file_version from public.documents where id = '${DOC1}'`) === sameEverything && live(G_R1) === '0' && isRefused(open(RILEY, DOC1))
+     && audits('document.file_view_confirmation_content_changed') === cc0 + 1 && audits('document.file_view_allowed') === al0,
+    '★ the bytes read at Allow differ from the bytes digested before the dialog — same path, same version, same five identities: REFUSED, nothing approved, the finding audited');
+  check(lastAudit('document.file_view_confirmation_content_changed') === `${OWNER}|api`, '  …recorded against the owner whose confirmation it was, and marked as attested by the API');
+  check(complete(refA, SHA('a')) === 'refused:file_view_confirmation_invalid' && gate(OWNER, refA) === 'refused:file_view_confirmation_invalid' && live(G_R1) === '0', '★ that reference is SPENT: the right digest afterwards does not help');
+  reset(); putObject(vault(DOC1));          // a clean slate: what follows must not depend on how the checks above came out
+  const refB = prepare(OWNER, G_R1, 1, SHA('a'));
+  check(gate(OWNER, refB) === `${vault(DOC1)}|1024|${q('select max_upload_bytes from public.upload_policy where id = 1')}|false` && complete(refB, SHA('a')) === 'allowed' && open(RILEY, DOC1) === `grantee:1:${SHA('a')}`,
+    'positive control: unchanged bytes — the gate hands over the object for the second read, the completion records the approval with the ATTESTED digest, and Riley opens');
+  check(lastAudit('document.file_view_allowed') === `${OWNER}|api` && q(`select approved_by_user_id from public.document_file_view_approvals where grant_id = '${G_R1}' and ended_at is null`) === OWNER, '  …approved by, and audited against, the owner — not the server connection');
+  check(complete(refB, SHA('a')) === 'refused:file_view_confirmation_invalid' && gate(OWNER, refB) === 'refused:file_view_confirmation_invalid' && q(`select count(*) from public.document_file_view_approvals where grant_id = '${G_R1}'`) === '1', '★ single use: a reference that recorded an approval cannot be presented again');
+  // unattested, somebody else's, expired, attested twice
+  const bare = begin(OWNER, G_S1, 1).split('|')[0];
+  check(isRef(bare) && gate(OWNER, bare) === 'refused:file_view_confirmation_invalid' && complete(bare, SHA('a')) === 'refused:file_view_confirmation_invalid' && live(G_S1) === '0', '★ a confirmation whose digest was never attested cannot be allowed — by the gate or by the completion');
+  check(attest(bare, SHA('a')) === 't' && attest(bare, SHA('b')) === 'refused:file_view_confirmation_invalid' && q(`select content_sha256 from public.document_file_view_confirmations where id = '${bare}'`) === SHA('a'), 'a digest is attested once: a second attestation is refused and the first digest stands');
+  check(gate(RILEY, bare) === 'refused:file_view_confirmation_invalid' && gate(OTHER_OWNER, bare) === 'refused:file_view_confirmation_invalid' && gate(STRANGER, bare) === 'refused:file_view_confirmation_invalid' && gate(OWNER, G(999)) === 'refused:file_view_confirmation_invalid',
+    '★ a reference is usable only by the person who asked for it: the grantee, another owner, a stranger and an unknown reference get the one answer');
+  check(gate(OWNER, bare).endsWith('|false'), 'positive control: the same reference passes the gate for the owner who asked');
+  must(psql(`update public.document_file_view_confirmations set expires_at = clock_timestamp() - interval '1 second' where id = '${bare}';`), 'the reference expires');
+  check(gate(OWNER, bare) === 'refused:file_view_confirmation_invalid' && complete(bare, SHA('a')) === 'refused:file_view_confirmation_invalid' && live(G_S1) === '0', '★ an expired reference is refused by the gate and by the completion');
+  const late = begin(OWNER, G_BOTH_DOC, 1).split('|')[0];   // a grant nothing above has touched, so this does not depend on how the checks above came out
+  must(psql(`update public.document_file_view_confirmations set expires_at = clock_timestamp() - interval '1 second' where id = '${late}';`), 'a second reference expires before it is attested');
+  check(attest(late, SHA('a')) === 'refused:file_view_confirmation_invalid', '  …and an expired reference cannot be attested');
+  const gr0 = Number(q(`select count(*) from public.audit_logs where action = 'document.file_view_approval_read' and metadata->>'phase' = 'allow'`));
+  const refG = prepare(OWNER, G_PRO, 1);
+  check(gate(OWNER, refG).endsWith('|false') && Number(q(`select count(*) from public.audit_logs where action = 'document.file_view_approval_read' and metadata->>'phase' = 'allow'`)) === gr0 + 1 && lastAudit('document.file_view_approval_read') === `${OWNER}|-`, 'the second read (at Allow) is recorded as an approval read of its own, against the owner who pressed Allow');
+  const refRep = prepare(OWNER, G_R2, 1);
+  must(psql(`update public.documents set storage_path = ${lit(vault(DOC2, 'c1'))} where id = '${DOC2}';`), 'the second document\'s file is replaced while its confirmation is open');
+  check(isRef(refRep) && gate(OWNER, refRep) === 'refused:file_view_file_changed' && complete(refRep, SHA('a')) === 'refused:file_view_file_changed' && live(G_R2) === '0', '★ a reference prepared for version 1 is refused once the file is version 2 — by the gate and by the completion');
+  check(Number(q(`select extract(epoch from (expires_at - created_at)) from public.document_file_view_confirmations where id = '${refB}'`)) > 590 && Number(q(`select extract(epoch from (expires_at - created_at)) from public.document_file_view_confirmations where id = '${refB}'`)) < 610, 'a reference lasts ten minutes');
+
+  // ══ the server connection is not the authorization ══
+  say('\n── the API\'s server connection can attest, and can do nothing a person\'s own session did not start ──');
+  reset(); putObject(vault(DOC1));
+  check(['select * from public.begin_document_file_view_confirmation' + `('${ESTATE}', '${DOC1}', '${RILEY}', '${G_R1}', 1)`, `select * from public.authorize_document_file_open('${DOC1}')`].every((sql) => { const r = svc(sql); return !r.ok && /permission denied/.test(r.err); })
+     && q(`select count(*) from public.document_file_view_confirmations`) === '0' && q(`select count(*) from public.document_file_open_attempts`) === '0',
+    '★ the server connection cannot open a confirmation or authorize an open: there is no row for it to attest against unless a signed-in person made one');
+  check(complete(G(999), SHA('a')) === 'refused:file_view_confirmation_invalid' && attest(G(999), SHA('a')) === 'refused:file_view_confirmation_invalid' && release(G(999), SHA('a')) === 'f' && release(null, SHA('a')) === 'f', '  …and a reference or an attempt it invents is refused');
+  const [o1, o2, o3] = [[OWNER, ESTATE], [RILEY, ESTATE], [OTHER_OWNER, ESTATE], [OWNER, ESTATE2], [OTHER_OWNER, ESTATE2]].reduce((acc, [u, e]) => { const named = q(`select public.file_view_owner_is('${u}', '${e}')`); const own = run(u, `select public.is_estate_owner('${e}')`).rows[0][0]; acc[0].push(named); acc[1].push(own); return acc; }, [[], []]).concat([null]);
+  check(o1.join('') === o2.join('') && o1.join('') === 'tffft' && q(`select public.file_view_owner_is(null, '${ESTATE}')`) === 'f', `ownership asked about a NAMED person is the same question as is_estate_owner asked by that person (${o1.join('')} = ${o2.join('')}), and nobody is never an owner`);
+  void o3;
+  const refOwn = prepare(OWNER, G_R1, 1), refOwn2 = begin(OWNER, G_S1, 1).split('|')[0];
+  must(psql(`update public.estates set owner_id = '${OTHER_OWNER}' where id = '${ESTATE}';`), 'the estate changes hands after the confirmations were opened');
+  check(complete(refOwn, SHA('a')) === 'refused:not_estate_owner' && attest(refOwn2, SHA('a')) === 'refused:not_estate_owner' && q(`select count(*) from public.document_file_view_approvals`) === '0',
+    '★ the person recorded on the confirmation no longer owns the estate: the server connection is refused the completion AND the attestation — its privilege is not their authorization');
+  must(psql(`update public.estates set owner_id = '${OWNER}' where id = '${ESTATE}';`), 'ownership restored');
+  check(complete(refOwn, SHA('a')) === 'allowed', 'positive control: with that person the owner again, the same call records the approval');
+
   // ══ attempt, release, mismatch ══
-  say('\n── an attempt is not a release: the last look needs the SAME live approval and the SAME digest ──');
+  say('\n── an attempt is not a release: the last look needs an unresolved attempt, the SAME live approval and the SAME digest ──');
   reset(); putObject(vault(DOC1)); allow(OWNER, G_R1, 1, SHA('a'));
   const [A1] = liveApproval(RILEY, DOC1);
   const at0 = audits('document.file_open_attempted'), rel0 = audits('document.file_open_released');
-  check(attempt(RILEY, DOC1) === `grantee:1:${A1}:1024` && audits('document.file_open_attempted') === at0 + 1 && audits('document.file_open_released') === rel0, 'an attempt is recorded as an attempt, names the approval it is under and the stored size — and is not a release');
-  check(release(RILEY, DOC1, 1, A1, SHA('a')) === 't' && audits('document.file_open_released') === rel0 + 1 && audits('document.file_open_attempted') === at0 + 1, 'positive control: the same approval and the same digest are released, and THAT is recorded as a release');
-  check(release(RILEY, DOC1, 9, A1, SHA('a')) === 'f' && release(RILEY, DOC1, 1, null, SHA('a')) === 'f' && release(RILEY, DOC1, 1, G(999), SHA('a')) === 'f' && release(RILEY, DOC1, 1, A1, 'nope') === 'f'
-     && audits('document.file_open_released') === rel0 + 1 && live(G_R1) === '1', 'another version, no approval, an approval that is not the live one, or a malformed digest: not released, nothing recorded, and the approval is untouched');
-  check(release(OWNER, DOC1, 1, null, SHA('9')) === 't' && release(OWNER, DOC1, 9, null, SHA('9')) === 'f' && release(OWNER, DOC1, 1, A1, SHA('a')) === 'f' && release(STRANGER, DOC1, 1, A1, SHA('a')) === 'f', 'the owner is released under no approval (never under someone else\'s, never for another version); a stranger presenting a real approval id is not');
+  check(attempt(RILEY, DOC1) === `grantee:1:${A1}:1024` && isRef(lastAttempt) && audits('document.file_open_attempted') === at0 + 1 && audits('document.file_open_released') === rel0, 'an attempt is recorded as an attempt, names the approval it is under and the stored size, has an id — and is not a release');
+  const T1 = lastAttempt;
+  check(release(T1, 'nope') === 'f' && audits('document.file_open_released') === rel0 && q(`select resolved_at is null from public.document_file_open_attempts where id = '${T1}'`) === 't', 'a malformed digest releases nothing and leaves the attempt as it was');
+  check(release(T1, SHA('a')) === 't' && audits('document.file_open_released') === rel0 + 1 && audits('document.file_open_attempted') === at0 + 1, 'positive control: the attempt, with the approved digest, is released — and THAT is recorded as a release');
+  check(lastAudit('document.file_open_released') === `${RILEY}|api`, '  …recorded against the person who opened it, and marked as attested by the API');
+  check(release(T1, SHA('a')) === 'f' && audits('document.file_open_released') === rel0 + 1 && live(G_R1) === '1', '★ one release per attempt: the same attempt cannot be released twice');
+  const T2 = attemptId(RILEY, DOC1);
+  must(psql(`update public.document_file_open_attempts set expires_at = clock_timestamp() - interval '1 second' where id = '${T2}';`), 'an attempt expires');
+  check(release(T2, SHA('a')) === 'f' && audits('document.file_open_released') === rel0 + 1, '★ an expired attempt is not released');
+  const TO = attemptId(OWNER, DOC1);
+  check(release(TO, SHA('9')) === 't' && lastAudit('document.file_open_released') === `${OWNER}|api`, 'the owner is released under no approval, whatever the digest of their own file');
   must(psql(`delete from storage.objects where bucket_id = 'documents' and name = ${lit(vault(DOC2))};`), 'no stored object for the second document');
   check(attempt(OWNER, DOC2) === 'owner:1:-:-', 'an attempt on an object storage has no size for says so (the server then reads nothing) — the document row\'s own size is never substituted');
+  // the person on the attempt is asked about AGAIN at release
+  const TS = attemptId(RILEY, DOC1);
+  must(psql(`update public.document_file_open_attempts set caller_user_id = '${STRANGER}' where id = '${TS}';`), 'verification only: the attempt is made to name somebody with no access');
+  check(release(TS, SHA('a')) === 'f' && audits('document.file_open_released') === rel0 + 2, '★ the release decides for the person recorded ON THE ATTEMPT, now: an attempt naming somebody with no access is not released');
   // ★ Turn off, then a fresh Allow of THE SAME BYTES, while the earlier open is still pending
   check(attempt(RILEY, DOC1) === `grantee:1:${A1}:1024`, 'an open is authorized under approval 1 and is pending (its bytes are being read)');
+  const TP = lastAttempt;
   check(turnOff(OWNER, G_R1) === 'turned_off' && allow(OWNER, G_R1, 1, SHA('a')) === 'allowed', '  …the owner turns it off and allows again — same person, same version, same digest');
   const [A2, A2sha] = liveApproval(RILEY, DOC1);
   check(A2 !== null && A2 !== A1 && A2sha === SHA('a'), 'precondition: the fresh approval is a different approval with the SAME digest (so only its identity can tell them apart)');
   const relBefore = audits('document.file_open_released');
-  check(release(RILEY, DOC1, 1, A1, SHA('a')) === 'f' && audits('document.file_open_released') === relBefore && live(G_R1) === '1', '★ the earlier pending open is NOT released under the new approval — and the new approval is not harmed by the attempt');
-  check(attempt(RILEY, DOC1) === `grantee:1:${A2}:1024` && release(RILEY, DOC1, 1, A2, SHA('a')) === 't', '  …a fresh open, authorized under the new approval, is released');
+  check(release(TP, SHA('a')) === 'f' && audits('document.file_open_released') === relBefore && live(G_R1) === '1', '★ the earlier pending open is NOT released under the new approval — and the new approval is not harmed by the attempt');
+  check(attempt(RILEY, DOC1) === `grantee:1:${A2}:1024` && release(lastAttempt, SHA('a')) === 't', '  …a fresh open, authorized under the new approval, is released');
   // ★ content mismatch
   const mm0 = audits('document.file_open_content_mismatch');
-  check(release(RILEY, DOC1, 1, A2, SHA('e')) === 'f' && live(G_R1) === '0' && endedWhy(G_R1) === 'owner_turned_off,content_mismatch' && audits('document.file_open_content_mismatch') === mm0 + 1,
+  const TM = attemptId(RILEY, DOC1);
+  check(release(TM, SHA('e')) === 'f' && live(G_R1) === '0' && endedWhy(G_R1) === 'owner_turned_off,content_mismatch' && audits('document.file_open_content_mismatch') === mm0 + 1,
     '★ the bytes held differ from the approved digest: not released, the approval is ENDED as content_mismatch, and the finding is audited');
-  check(isRefused(open(RILEY, DOC1)) && release(RILEY, DOC1, 1, A2, SHA('a')) === 'f' && audits('document.file_open_content_mismatch') === mm0 + 1, '  …every later open is refused, the right digest no longer helps, and the finding is recorded once');
+  check(lastAudit('document.file_open_content_mismatch') === `${RILEY}|api` && q(`select outcome from public.document_file_open_attempts where id = '${TM}'`) === 'content_mismatch', '  …recorded against the person whose open found it, as attested by the API');
+  check(isRefused(open(RILEY, DOC1)) && release(TM, SHA('a')) === 'f' && audits('document.file_open_content_mismatch') === mm0 + 1, '  …every later open is refused, the right digest no longer helps, and the finding is recorded once');
   check(/file_view_approval_ended_is_final/.test(run(null, `update public.document_file_view_approvals set ended_at = null, ended_reason = null where id = '${A2}'`).err), '  …and that ending is final like every other');
   check(allow(OWNER, G_R1, 1, SHA('e')) === 'allowed' && open(RILEY, DOC1) === `grantee:1:${SHA('e')}`, '  …until the owner looks again and allows it afresh');
-  check(release(SAM, DOC1, 1, liveApproval(RILEY, DOC1)[0], SHA('0')) === 'f' && live(G_R1) === '1', 'somebody else presenting Riley\'s approval with a wrong digest ends nothing');
 
   // ══ 29 · one refusal ══
   say('\n── 29 · every refusal is the same ──');
@@ -460,29 +607,45 @@ try {
   // open must still refuse.
   say('\n── the open decides for itself, even where the ending rule did not run ──');
   reset(); allow(OWNER, G_R1, 1); allow(OWNER, G_S1, 1);
+  const pendSam = attemptId(SAM, DOC1), pendRiley = attemptId(RILEY, DOC1);
   must(psql(`alter table public.access_grants disable trigger access_grants_file_view_rule;
     update public.access_grants set visibility_tier = 'limited_detail' where id = '${G_S1}';`), 'downgrade Sam with the grant rule off');
   check(live(G_S1) === '1', 'precondition: with the rule off, Sam\'s approval is still live after the downgrade');
-  check(isRefused(open(SAM, DOC1)) && confirm(SAM, DOC1, 1) === 'f' && hints(SAM) === '', '★ a live approval over a grant that is no longer eligible: refused, second look no, hint empty');
+  check(isRefused(open(SAM, DOC1)) && pendSam !== null && release(pendSam, SHA('a')) === 'f' && hints(SAM) === '', '★ a live approval over a grant that is no longer eligible: refused, the pending open\'s last look says no, hint empty');
   check(open(RILEY, DOC1).startsWith('grantee:1'), 'positive control: Riley, untouched, still opens');
   must(psql(`alter table public.documents disable trigger documents_file_view_rule;
     update public.documents set storage_path = ${lit(vault(DOC1, 'x1'))} where id = '${DOC1}';`), 'replace the file with the document rule off');
   check(live(G_R1) === '1' && version(DOC1) === '2', 'precondition: with the rule off, Riley\'s version-1 approval is still live and the document is version 2');
-  check(isRefused(open(RILEY, DOC1)) && confirm(RILEY, DOC1, 2) === 'f' && confirm(RILEY, DOC1, 1) === 'f' && hints(RILEY) === '', '★ a live approval for version 1 over a version-2 file: refused, second look no for either version, hint empty');
+  check(isRefused(open(RILEY, DOC1)) && pendRiley !== null && release(pendRiley, SHA('a')) === 'f' && hints(RILEY) === '', '★ a live approval for version 1 over a version-2 file: refused, the pending open\'s last look says no, hint empty');
   const stOff = asOwner(`select allowed from public.document_file_view_state('${DOC1}') where grant_id = '${G_R1}'`);
   check(stOff.ok && stOff.rows[0][0] === 'f', '  …and the owner\'s panel does not show it as allowed');
   must(psql(`alter table public.access_grants enable trigger access_grants_file_view_rule; alter table public.documents enable trigger documents_file_view_rule;`), 're-enable the rules');
 
-  // ══ permissions ══
-  say('\n── permissions ──');
+  // ══ permissions — through the real privileges of the three API roles ══
+  say('\n── permissions: what each role can and cannot do, asked of the database as that role ──');
   const denied = (r) => !r.ok && /permission denied/.test(r.err);
+  reset(); putObject(vault(DOC1)); allow(OWNER, G_R1, 1);
+  const refP = prepare(OWNER, G_S1, 1), bareP = begin(OWNER, G_PRO, 1).split('|')[0], attP = attemptId(RILEY, DOC1);
+  const TABLES = ['document_file_view_approvals', 'document_file_view_confirmations', 'document_file_open_attempts'];
   for (const [who, uid, role] of [['a signed-in user', OWNER, null], ['anon', null, 'anon'], ['the service role', null, 'service_role']]) {
     const pre = role ? `set role ${role};` : '';
-    check(['select count(*) from public.document_file_view_approvals', `delete from public.document_file_view_approvals`, `update public.document_file_view_approvals set ended_at = now(), ended_reason = 'owner_turned_off'`].every((s) => denied(run(uid, s, pre))), `${who} cannot read or write the approvals table`);
-    check([`select public.file_view_eligible('${G_R1}')`, `select public.file_view_take_locks('${ESTATE}')`, `select public.file_view_end_ineligible('${ESTATE}')`, `select * from public.file_open_resolve('${DOC1}')`, `select public.file_view_check_binding('${ESTATE}', '${DOC1}', '${RILEY}', '${G_R1}', 1)`].every((s) => denied(run(uid, s, pre))), `${who} cannot call the internal routines`);
+    check(TABLES.every((t) => [`select count(*) from public.${t}`, `delete from public.${t}`, `update public.${t} set id = id`, `insert into public.${t} select * from public.${t}`].every((sql) => denied(run(uid, sql, pre)))), `${who} cannot read or write the approvals, confirmations or attempts tables`);
+    check([`select public.file_view_eligible('${G_R1}')`, `select public.file_view_take_locks('${ESTATE}')`, `select public.file_view_end_ineligible('${ESTATE}')`, `select * from public.file_open_resolve('${RILEY}', '${DOC1}')`, `select public.file_view_check_binding('${OWNER}', '${ESTATE}', '${DOC1}', '${RILEY}', '${G_R1}', 1)`, `select public.file_view_owner_is('${OWNER}', '${ESTATE}')`, `select public.file_view_audit('${OWNER}', 'document.file_open_released', '${DOC1}', '${ESTATE}', '{}'::jsonb)`].every((sql) => denied(run(uid, sql, pre))), `${who} cannot call the internal routines`);
   }
-  check([allowSql(G_R1, 1), `select * from public.authorize_document_file_approval_read('${ESTATE}', '${DOC1}', '${RILEY}', '${G_R1}', 1)`, `select public.turn_off_document_file_view('${G_R1}')`, `select * from public.authorize_document_file_open('${DOC1}')`, `select public.release_document_file_open('${DOC1}', 1, null, ${lit(SHA('a'))})`, `select * from public.document_file_view_hints('${ESTATE}')`, `select * from public.document_file_view_state('${DOC1}')`].every((s) => denied(run(null, s, 'set role anon;')) && denied(run(null, s, 'set role service_role;'))), 'anon and the service role can call none of the seven caller routines');
-  check(run(OWNER, `select public.release_document_file_open('${DOC1}', 1, null, ${lit(SHA('a'))})`).ok, 'positive control: a signed-in user CAN call a caller routine (so the denials above are not a broken probe)');
+  const CALLER = [`select * from public.begin_document_file_view_confirmation('${ESTATE}', '${DOC1}', '${SAM}', '${G_S1}', 1)`, gateSql(refP), `select public.turn_off_document_file_view('${G_R1}')`, `select * from public.authorize_document_file_open('${DOC1}')`, `select * from public.document_file_view_hints('${ESTATE}')`, `select * from public.document_file_view_state('${DOC1}')`];
+  const ATTESTING = [attestSql(bareP, SHA('a')), completeSql(refP, SHA('a')), releaseSql(attP, SHA('a'))];
+  check(CALLER.every((sql) => denied(run(null, sql, 'set role anon;')) && denied(svc(sql))), 'anon and the service role can call none of the six caller routines');
+  const facts = () => q(`select (select count(*) from public.document_file_view_approvals) || '|' || (select count(*) from public.document_file_view_confirmations where attested_at is not null) || '|' || (select count(*) from public.document_file_open_attempts where resolved_at is not null) || '|' || (select count(*) from public.audit_logs where action in ('document.file_open_released', 'document.file_open_content_mismatch', 'document.file_view_allowed', 'document.file_view_confirmation_content_changed'))`);
+  const factsBefore = facts();
+  for (const [who, uid, role] of [['★ a signed-in OWNER', OWNER, null], ['★ a signed-in grantee', RILEY, null], ['anon', null, 'anon']]) {
+    const pre = role ? `set role ${role};` : '';
+    check(ATTESTING.every((sql) => denied(run(uid, sql, pre))) && facts() === factsBefore, `${who} cannot attest a digest, complete an Allow, or record a release or a content mismatch — permission denied, and nothing is recorded`);
+  }
+  check(q(`select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace, unnest(array['anon', 'authenticated']) r where n.nspname = 'public' and p.proname in (${ROUTINES.map(lit).join(',')}) and 'p_content_sha256' = any(coalesce(p.proargnames, '{}')) and has_function_privilege(r, p.oid, 'execute')`) === '0'
+     && q(`select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname in (${ROUTINES.map(lit).join(',')}) and 'p_content_sha256' = any(coalesce(p.proargnames, '{}'))`) === '3',
+    'no routine a client role can execute takes a digest at all (three routines take one; all three are API-only)');
+  check(run(OWNER, CALLER[5]).ok && run(OWNER, gateSql(refP)).ok, 'positive control: a signed-in owner CAN call a caller routine (so the denials above are not a broken probe)');
+  check(attest(bareP, SHA('a')) === 't' && complete(refP, SHA('a')) === 'allowed' && release(attP, SHA('a')) === 't' && facts() !== factsBefore, 'positive control: the SAME three statements, on the server connection, are accepted — the legitimate API path works');
 
   // ══ isolation ══
   say('\n── isolation: a transaction that is not READ COMMITTED is refused, and changes nothing ──');
@@ -490,65 +653,69 @@ try {
   const rr = (sql) => run(OWNER, `commit`, `begin isolation level repeatable read;\n${sql};`);
   const r1 = rr(`update public.access_grants set visibility_tier = 'range_only' where id = '${G_R1}'`);
   check(!r1.ok && /file_view_isolation_unsupported/.test(r1.err) && live(G_R1) === '1' && q(`select visibility_tier from public.access_grants where id = '${G_R1}'`) === 'full_detail', 'a repeatable-read downgrade of a document grant is refused: the grant and the approval are unchanged');
-  const r2 = rr(allowSql(G_S1, 1));
-  check(!r2.ok && /file_view_isolation_unsupported/.test(r2.err) && live(G_S1) === '0', 'a repeatable-read Allow is refused and records nothing');
+  const refIso = prepare(OWNER, G_S1, 1);
+  const r2 = svc('commit', `begin isolation level repeatable read;\n${completeSql(refIso, SHA('a'))};`);
+  check(isRef(refIso) && !r2.ok && /file_view_isolation_unsupported/.test(r2.err) && live(G_S1) === '0', 'a repeatable-read Allow is refused and records nothing');
+  check(complete(refIso, SHA('a')) === 'allowed', '  …and the same reference, at the default isolation, is honoured (the refusal spent nothing)');
   const r3 = rr(`update public.access_grants set visibility_tier = 'range_only' where id = '${G_CAT}'`);
   check(r3.ok && q(`select visibility_tier from public.access_grants where id = '${G_CAT}'`) === 'range_only', 'a category grant is outside the rule: the same repeatable-read write to it succeeds');
 
   // ══ two connections ══
   say('\n── two connections: Allow racing a loss of eligibility, in both orders ──');
   reset();
-  const A = await new Session().init(), B = await new Session().init();
-  const asSess = async (s, uid) => { await s.run(`select set_config('app.uid', '${uid}', false)`); await s.run('set role authenticated'); };
-  await asSess(A, OWNER); await asSess(B, OWNER);
-  await A.run('begin'); await A.run(`update public.access_grants set visibility_tier = 'range_only' where id = '${G_R1}'`);
-  let done = false; const pB = B.start(allowSql(G_R1, 1)).then((v) => { done = true; return v; });
+  // O = the signed-in owner's connection, V = the API's server connection, P = a privileged writer.
+  const O = await new Session().init(), V = await new Session().init(), P = await new Session().init();
+  await O.run(`select set_config('app.uid', '${OWNER}', false)`); await O.run('set role authenticated');
+  await V.run(`select set_config('app.uid', '', false)`); await V.run('set role service_role');
+  const ref1 = prepare(OWNER, G_R1, 1), ref2 = prepare(OWNER, G_S1, 1), ref3 = prepare(OWNER, G_PRO, 1);
+  check([ref1, ref2, ref3].every(isRef), 'precondition: three confirmations are prepared before the races');
+  await O.run('begin'); await O.run(`update public.access_grants set visibility_tier = 'range_only' where id = '${G_R1}'`);
+  let done = false; const pV = V.start(completeSql(ref1, SHA('a'))).then((v) => { done = true; return v; });
   await sleep(1200);
-  const waited = !done; await A.run('commit'); const ansB = await pB;
-  check(waited && /file_view_not_eligible/.test(ansB) && live(G_R1) === '0', `loss first, Allow second: Allow WAITED for the loss to commit, then recorded nothing (${ansB.split('\n').pop()})`);
-  await B.run('rollback');
-  await A.run('begin'); const ansA = await A.run(allowSql(G_S1, 1));
-  done = false; const pB2 = B.start(`update public.access_grants set visibility_tier = 'range_only' where id = '${G_S1}'`).then((v) => { done = true; return v; });
+  const waited = !done; await O.run('commit'); const ansV = await pV;
+  check(waited && /file_view_not_eligible/.test(ansV) && live(G_R1) === '0', `loss first, Allow second: Allow WAITED for the loss to commit, then recorded nothing (${ansV.split('\n').pop()})`);
+  await V.run('rollback');
+  await V.run('begin'); const ansA = await V.run(completeSql(ref2, SHA('a')));
+  done = false; const pO = O.start(`update public.access_grants set visibility_tier = 'range_only' where id = '${G_S1}'`).then((v) => { done = true; return v; });
   await sleep(1200);
-  const waited2 = !done; await A.run('commit'); await pB2;
+  const waited2 = !done; await V.run('commit'); await pO;
   check(waited2 && /allowed/.test(ansA) && live(G_S1) === '0' && endedWhy(G_S1) === 'eligibility_lost', 'Allow first, loss second: the loss WAITED for Allow to commit, then ended the approval it had just recorded');
-  await A.run('begin'); await A.run(allowSql(G_PRO, 1)); await A.run('rollback');
-  check(live(G_PRO) === '0', 'a rolled-back Allow leaves no approval');
+  await V.run('begin'); await V.run(completeSql(ref3, SHA('a'))); await V.run('rollback');
+  check(live(G_PRO) === '0' && q(`select used_at is null from public.document_file_view_confirmations where id = '${ref3}'`) === 't', 'a rolled-back Allow leaves no approval, and its reference unspent');
   // ★ the binding, and ownership, change while Allow is WAITING for the estate lock
   reset();
-  const shownR1 = bindingOf(G_R1);
-  await A.run(`select set_config('app.uid', '', false)`); await A.run('reset role');
-  await A.run('begin'); await A.run(`update public.access_grants set grantee_user_id = '${STRANGER}' where id = '${G_R1}'`);
-  done = false; const pB3 = B.start(`select public.allow_document_file_view(${bindArgs(G_R1, 1, shownR1)}, ${lit(SHA('a'))})`).then((v) => { done = true; return v; });
+  const refR1 = prepare(OWNER, G_R1, 1), refR2 = prepare(OWNER, G_R2, 1);
+  check(isRef(refR1) && isRef(refR2) && gate(OWNER, refR1).endsWith('|false') && gate(OWNER, refR2).endsWith('|false'), 'precondition: both references passed the Allow gate BEFORE anything changed');
+  await P.run('begin'); await P.run(`update public.access_grants set grantee_user_id = '${STRANGER}' where id = '${G_R1}'`);
+  done = false; const pV3 = V.start(completeSql(refR1, SHA('a'))).then((v) => { done = true; return v; });
   await sleep(1200);
-  const waited3 = !done; await A.run('commit'); const ansB3 = await pB3;
-  check(waited3 && /file_view_binding_changed/.test(ansB3) && q(`select count(*) from public.document_file_view_approvals`) === '0', `★ re-bound first, Allow second: Allow WAITED, looked again after the lock, and approved nobody (${ansB3.split('\n').pop()})`);
-  await B.run('rollback');
-  const shownR2 = bindingOf(G_R2);
-  await A.run('begin'); await A.run(`update public.access_grants set updated_at = now() where id = '${G_R2}'`); await A.run(`update public.estates set owner_id = '${OTHER_OWNER}' where id = '${ESTATE}'`);
-  done = false; const pB4 = B.start(`select public.allow_document_file_view(${bindArgs(G_R2, 1, shownR2)}, ${lit(SHA('a'))})`).then((v) => { done = true; return v; });
+  const waited3 = !done; await P.run('commit'); const ansV3 = await pV3;
+  check(waited3 && /file_view_binding_changed/.test(ansV3) && q(`select count(*) from public.document_file_view_approvals`) === '0', `★ re-bound first, Allow second: Allow WAITED, looked again after the lock, and approved nobody (${ansV3.split('\n').pop()})`);
+  await V.run('rollback');
+  await P.run('begin'); await P.run(`update public.access_grants set updated_at = now() where id = '${G_R2}'`); await P.run(`update public.estates set owner_id = '${OTHER_OWNER}' where id = '${ESTATE}'`);
+  done = false; const pV4 = V.start(completeSql(refR2, SHA('a'))).then((v) => { done = true; return v; });
   await sleep(1200);
-  const waited4 = !done; await A.run('commit'); const ansB4 = await pB4;
-  check(waited4 && /not_estate_owner/.test(ansB4) && live(G_R2) === '0', `★ ownership moved while Allow waited: ownership is asked AGAIN after the lock, and nothing is approved (${ansB4.split('\n').pop()})`);
-  await B.run('rollback');
+  const waited4 = !done; await P.run('commit'); const ansV4 = await pV4;
+  check(waited4 && /not_estate_owner/.test(ansV4) && live(G_R2) === '0', `★ ownership moved while Allow waited: the requester's ownership is asked AGAIN after the lock, and nothing is approved (${ansV4.split('\n').pop()})`);
+  await V.run('rollback');
   must(psql(`update public.estates set owner_id = '${OWNER}' where id = '${ESTATE}';`), 'ownership restored');
-  check(allow(OWNER, G_R2, 1) === 'allowed', 'positive control: with ownership back, the same confirmation is recorded');
-  A.end(); B.end();
+  check(complete(refR2, SHA('a')) === 'allowed', 'positive control: with ownership back, the same reference is honoured');
+  O.end(); V.end(); P.end();
 
   // ══ the runbook's own SQL ══
   say('\n── the runbook: postcheck, rollback, and applying again ──');
-  const POST_EXPECTED = '17|5|t|0|f|f|f|t|f|f|t|f|f|t|t|f|t';
+  const POST_EXPECTED = '21|5|3|0|0|6|0|0|3|0|0|0|0|0|t';
   const postcheck = () => { const c = firstRow(runbookSql('postcheck-0072')).split('|'); c.splice(2, 1); return c.join('|'); };   // column 3 (documents not at version 1) depends on the fixture; asserted separately
   check(postcheck() === POST_EXPECTED, `the runbook postcheck answers as documented: ${postcheck()}`);
-  check(firstRow(runbookSql('preflight-0072')).split('|')[1] === '17', 'the preflight reports 0072 as already applied (17)');
+  check(firstRow(runbookSql('preflight-0072')).split('|')[1] === '21', 'the preflight reports 0072 as already applied (21)');
   const others = () => q(`select md5(string_agg(p.oid::regprocedure::text || md5(p.prosrc), ',' order by p.oid::regprocedure::text)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname not in (${ROUTINES.map(lit).join(',')})`);
   const othersBefore = others(), docsBefore = q(`select count(*) from public.documents`), grantsBefore = q(`select md5(string_agg(g::text, ',' order by g.id)) from public.access_grants g`);
   must(psql(runbookSql('rollback-0072')), 'runbook rollback');
   check(q(`select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname in (${ROUTINES.map(lit).join(',')})`) === '0'
      && q(`select count(*) from pg_trigger where not tgisinternal and tgname ~ 'file_view|documents_file_version'`) === '0'
-     && q(`select to_regclass('public.document_file_view_approvals') is null`) === 't'
+     && q(`select to_regclass('public.document_file_view_approvals') is null and to_regclass('public.document_file_view_confirmations') is null and to_regclass('public.document_file_open_attempts') is null`) === 't'
      && q(`select count(*) from information_schema.columns where table_schema = 'public' and table_name = 'documents' and column_name = 'file_version'`) === '0',
-    'rollback removes all seventeen routines, all five triggers, the approvals table and the version column');
+    'rollback removes all twenty-one routines, all five triggers, the three tables and the version column');
   check(others() === othersBefore && q(`select count(*) from public.documents`) === docsBefore && q(`select md5(string_agg(g::text, ',' order by g.id)) from public.access_grants g`) === grantsBefore,
     '…and leaves every other routine, every document and every grant exactly as it was');
   check(asOwner(`select count(*) from public.update_document_grant('${G_S1}', 'full_detail')`).ok && asOwner(`select public.update_vault_document('${DOC2}', 'Property deed (land)', null, null)`).ok,

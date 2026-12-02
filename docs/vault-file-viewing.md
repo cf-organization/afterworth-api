@@ -11,36 +11,63 @@ document, on top of a currently released, document-specific `full_detail` grant.
 
 | Piece | Where |
 |---|---|
-| File version, approvals table, ending rules, the seven caller routines | `db/migrations/0072_20261201_vault_file_viewing.sql` (mirror: `db/functions/vault_file_viewing.sql`) |
+| File version, three tables, ending rules, six caller routines and three API-only attesting routines | `db/migrations/0072_20261201_vault_file_viewing.sql` (mirror: `db/functions/vault_file_viewing.sql`) |
 | The bounded read of the stored object, the digest, the response | `lib/vault/fileViewing.ts` |
-| Four actions on the existing grants route | `api/vault/grants/[action].ts` — `file_view_state`, `allow_file_view`, `turn_off_file_view`, `open_file` |
+| Five actions on the existing grants route | `api/vault/grants/[action].ts` — `file_view_state`, `prepare_file_view`, `allow_file_view`, `turn_off_file_view`, `open_file` |
 | The list hint `canOpenFile` | `api/vault/documents.ts` |
 
-The four actions live on the grants route because the deployment is at the Hobby 12-function ceiling. No
+The five actions live on the grants route because the deployment is at the Hobby 12-function ceiling. No
 function was added.
 
-## What a confirmation is bound to, and what a release requires (review corrections, 2026-12-01)
+## What a confirmation is bound to, who may attest, and what a release requires (review corrections, 2026-12-01)
 
-**Allow.** The owner's confirmation names five things — estate, document, person, grant, file version —
-and the client sends all five back. The server adds the sixth: the SHA-256 of the stored bytes, which it
-computes itself.
+**The confirmation is bound to bytes before the dialog is shown.** Two steps:
 
-1. `authorize_document_file_approval_read` checks ownership, the five-part binding, eligibility and the
-   version **before any stored byte is read**, and records `document.file_view_approval_read`.
-2. The API reads the object once, within bounds, and hashes it.
-3. `allow_document_file_view` takes the estate lock and then asks **everything again** — ownership and
-   the same five identities (`file_view_check_binding`) — before recording the approval with the digest.
+1. **Prepare** (`prepare_file_view`, when the owner asks to see the dialog).
+   `begin_document_file_view_confirmation`, run as the signed-in owner, checks ownership, the five-part
+   binding (estate, document, person, grant, file version), eligibility and the version **before any
+   stored byte is read**, creates a confirmation row and records `document.file_view_approval_read`.
+   The API reads the object once, within bounds, hashes it, and attests the digest onto the row
+   (`attest_document_file_view_confirmation`). The owner's device receives only the row's id — the
+   **confirmation reference** — and its expiry. The dialog carries that reference.
+2. **Allow** (`allow_file_view { confirmationRef }`). `authorize_document_file_view_allow`, run as the
+   signed-in owner, requires the reference to be theirs, attested, unused and unexpired, and everything
+   it names to still hold. The API reads the object **again** and hashes it.
+   `complete_document_file_view_allow` takes the estate lock and then asks **everything again** —
+   the requester's ownership and the same five identities (`file_view_check_binding`) — and compares the
+   digest read now with the digest attested in step 1.
 
-A grant that was reassigned to another person or document while the confirmation was open is refused with
-`file_view_binding_changed`; nothing is approved for somebody else. The digest argument is reachable by an
-owner calling the routine directly; a digest that is not the file's can only make every open refuse and
-end the approval. It cannot widen access.
+- **Changed bytes are refused even when nothing else changed.** Same path, same version, same five
+  identities, different bytes: `409 file_view_content_changed`, nothing approved,
+  `document.file_view_confirmation_content_changed` recorded. The owner must look again.
+- **A reference is single use and lasts 10 minutes.** Any answer from the completing routine spends it.
+  Unknown, somebody else's, unattested, used and expired are one answer: `409 file_view_confirmation_invalid`.
+- A grant reassigned to another person or document while the confirmation was open is refused with
+  `file_view_binding_changed`; nothing is approved for somebody else.
 
-**Open.** `authorize_document_file_open` records the *attempt* and returns the approval it was authorized
-under. After the bounded read, `release_document_file_open` is the last look before the buffer is handed to
-the response. It says yes only if the caller is still permitted, the version is unchanged, and — for a
-person who is not the owner — the live approval is **the same approval** and its digest equals the digest
-of the buffer.
+**Who may attest.** Three facts can be stated only on the API's server connection (`service_role`); a
+signed-in client has no privilege to execute the routines that record them, and no routine a client can
+execute takes a digest:
+
+| Fact | Routine (API only) |
+|---|---|
+| "These are the bytes I read" (the digest for a confirmation, and at Allow) | `attest_document_file_view_confirmation`, `complete_document_file_view_allow` |
+| "The stored bytes differ from what was approved" | `complete_document_file_view_allow`, `release_document_file_open` |
+| "A verified response was released" | `release_document_file_open` |
+
+**The server connection is not the authorization.** Each of those routines acts only on a row that a
+person's **own signed-in session** created — a confirmation (`begin_…`) or an open attempt
+(`authorize_document_file_open`). The routine reads who that person is **from the row**, never from the
+API, and asks again whether that person owns the estate, or may open the file, now. The server connection
+cannot create a confirmation or an attempt (it has no privilege on those routines, and no identity), so
+it cannot approve or release anything nobody asked for.
+
+**Open.** `authorize_document_file_open`, run as the signed-in caller, records the *attempt* and returns
+its id. After the bounded read, `release_document_file_open(attempt, digest)` is the last look before the
+buffer is handed to the response. It says yes only if the attempt is unresolved and unexpired (one release
+per attempt, 2 minutes), the person recorded on it is still permitted, the version is
+unchanged, and — for a person who is not the owner — the live approval is **the same approval** the
+attempt was authorized under and its digest equals the digest of the buffer.
 
 - **Turn off, then Allow again, while an earlier open is pending:** the new approval has a new identity,
   so the earlier open is not released. The person opens again and is served under the new approval. This
@@ -48,7 +75,7 @@ of the buffer.
   the approval it was authorized under.
 - **Content mismatch:** if the stored bytes differ from the approved digest, the approval is ended
   (`content_mismatch`, final) and `document.file_open_content_mismatch` is recorded. The owner must choose
-  again. A caller can only ever end *their own* approval this way.
+  again. Only the API can report this; a signed-in client cannot end anybody's approval by claiming one.
 
 **Bounded reads (Allow and Open).** Before the first byte: storage's own size for the object
 (`storage.objects.metadata`) must be present and within the upload ceiling, and so must the response's
@@ -59,11 +86,15 @@ size or the ceiling. Always: a 20-second limit. An object with no recorded size 
 
 | Event | Means |
 |---|---|
-| `document.file_view_approval_read` | the server read the file to establish a digest for an approval |
+| `document.file_view_approval_read` | the server is about to read the file for a confirmation (`phase: confirmation`) or for an Allow (`phase: allow`) |
+| `document.file_view_confirmation_content_changed` | at Allow, the stored bytes were not the bytes digested before the dialog was shown; nothing was approved |
 | `document.file_view_allowed` / `document.file_view_turned_off` | the owner's choice |
 | `document.file_open_attempted` | an open passed every check; a storage read is about to happen |
 | `document.file_open_released` | a verified response was released for sending |
 | `document.file_open_content_mismatch` | stored bytes differed from the approved digest; the approval was ended |
+
+Events recorded on the API's connection carry the person they belong to as the actor and
+`attested_by: api` in their details.
 
 An attempt with no release is an open that sent nothing. A refused request (no permission) records nothing:
 the refusal is one identical answer and is not an event about the document.
@@ -110,13 +141,13 @@ viewing is simply absent there.
 
 Hosted SQL is run by the owner. Nonprod first; production separately.
 
-1. Run `preflight-0072`. Expect `prerequisites_missing = 0`, `already_applied = 0` (or `17` if re-applying the current text; any other number means an older draft of 0072 is present — stop and run `rollback-0072` first),
+1. Run `preflight-0072`. Expect `prerequisites_missing = 0`, `already_applied = 0` (or `21` if re-applying the current text; any other number means an older draft of 0072 is present — stop and run `rollback-0072` first),
    and `default_isolation = read committed`. `documents_without_a_stored_size` is informational: a
    document counted there has no object, or no recorded size, in storage, and its file will be refused
    rather than read. It does not block the migration.
 2. Paste **the whole file** `db/migrations/0072_20261201_vault_file_viewing.sql` and run it once. It is
    idempotent. It adds a column with a default to `documents` (a catalog-only change on current Postgres),
-   one table, five triggers and seventeen routines. It changes no existing routine, policy, grant or row.
+   three tables, five triggers and twenty-one routines. It changes no existing routine, policy, grant or row.
 3. Run `postcheck-0072`. Expect the values in the comments.
 
 ```sql
@@ -125,7 +156,7 @@ select
   (select count(*) from (values ('document_grantable'), ('release_condition_satisfied'), ('estate_lifecycle_state'), ('is_estate_owner'), ('write_audit')) as need(fn)
     where not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = need.fn)) as prerequisites_missing,   -- 0
   (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.proname in ('documents_file_version','document_file_view_approvals_guard','file_view_take_locks','file_view_eligible','file_view_end_ineligible','documents_file_view_rule','access_grants_file_view_rule','estate_lifecycle_file_view_rule','allow_document_file_view','turn_off_document_file_view','file_open_resolve','authorize_document_file_open','release_document_file_open','file_view_check_binding','authorize_document_file_approval_read','document_file_view_hints','document_file_view_state')) as already_applied,                                                     -- 0 before, 17 after
+    where n.nspname = 'public' and p.proname in ('documents_file_version','document_file_view_approvals_guard','file_view_take_locks','file_view_eligible','file_view_end_ineligible','documents_file_view_rule','access_grants_file_view_rule','estate_lifecycle_file_view_rule','file_view_owner_is','file_view_audit','file_view_check_binding','begin_document_file_view_confirmation','attest_document_file_view_confirmation','authorize_document_file_view_allow','complete_document_file_view_allow','turn_off_document_file_view','file_open_resolve','authorize_document_file_open','release_document_file_open','document_file_view_hints','document_file_view_state','allow_document_file_view','authorize_document_file_approval_read','confirm_document_file_open')) as already_applied,   -- 0 before, 21 after
   current_setting('default_transaction_isolation') as default_isolation,                                                             -- read committed
   (select count(*) from public.documents) as documents,
   (select count(*) from public.access_grants where document_id is not null and status = 'active') as active_document_grants,
@@ -135,26 +166,38 @@ select
 
 ```sql
 -- postcheck-0072 (read-only)
+with fn as (
+  select p.oid, p.proname, p.proargnames,
+         case when p.proname in ('begin_document_file_view_confirmation','authorize_document_file_view_allow','turn_off_document_file_view','authorize_document_file_open','document_file_view_hints','document_file_view_state') then 'caller'
+              when p.proname in ('attest_document_file_view_confirmation','complete_document_file_view_allow','release_document_file_open') then 'attesting'
+              else 'internal' end as kind
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+   where n.nspname = 'public' and p.proname in ('documents_file_version','document_file_view_approvals_guard','file_view_take_locks','file_view_eligible','file_view_end_ineligible','documents_file_view_rule','access_grants_file_view_rule','estate_lifecycle_file_view_rule','file_view_owner_is','file_view_audit','file_view_check_binding','begin_document_file_view_confirmation','attest_document_file_view_confirmation','authorize_document_file_view_allow','complete_document_file_view_allow','turn_off_document_file_view','file_open_resolve','authorize_document_file_open','release_document_file_open','document_file_view_hints','document_file_view_state')
+), tb as (
+  select c.oid, c.relname, c.relrowsecurity from pg_class c
+   where c.oid in ('public.document_file_view_approvals'::regclass, 'public.document_file_view_confirmations'::regclass, 'public.document_file_open_attempts'::regclass)
+)
 select
-  (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.proname in ('documents_file_version','document_file_view_approvals_guard','file_view_take_locks','file_view_eligible','file_view_end_ineligible','documents_file_view_rule','access_grants_file_view_rule','estate_lifecycle_file_view_rule','allow_document_file_view','turn_off_document_file_view','file_open_resolve','authorize_document_file_open','release_document_file_open','file_view_check_binding','authorize_document_file_approval_read','document_file_view_hints','document_file_view_state')) as routines,                                                            -- 17
+  (select count(*) from fn) as routines,                                                                                             -- 21
   (select count(*) from pg_trigger where not tgisinternal and tgenabled = 'O' and tgname in ('documents_file_version','documents_file_view_rule',
       'access_grants_file_view_rule','estate_lifecycle_file_view_rule','document_file_view_approvals_guard')) as triggers_enabled,          -- 5
   (select count(*) from public.documents where file_version is distinct from 1) as documents_not_version_1,                          -- 0 immediately after the first apply
-  (select relrowsecurity from pg_class where oid = 'public.document_file_view_approvals'::regclass) as approvals_rls,                -- t
-  (select count(*) from pg_policies where schemaname = 'public' and tablename = 'document_file_view_approvals') as approvals_policies, -- 0
-  has_table_privilege('authenticated', 'public.document_file_view_approvals', 'select') as approvals_authenticated,                  -- f
-  has_table_privilege('service_role',  'public.document_file_view_approvals', 'select') as approvals_service_role,                   -- f
-  has_table_privilege('anon',          'public.document_file_view_approvals', 'select') as approvals_anon,                           -- f
-  has_function_privilege('authenticated', 'public.authorize_document_file_open(uuid)', 'execute')          as open_authenticated,    -- t
-  has_function_privilege('anon',          'public.authorize_document_file_open(uuid)', 'execute')          as open_anon,             -- f
-  has_function_privilege('service_role',  'public.authorize_document_file_open(uuid)', 'execute')          as open_service_role,     -- f
-  has_function_privilege('authenticated', 'public.allow_document_file_view(uuid,uuid,uuid,uuid,integer,text)', 'execute') as allow_authenticated, -- t
-  has_function_privilege('authenticated', 'public.file_view_eligible(uuid)', 'execute')                    as eligible_authenticated, -- f
-  has_function_privilege('authenticated', 'public.file_open_resolve(uuid)', 'execute')                     as resolve_authenticated,  -- f
-  has_function_privilege('authenticated', 'public.release_document_file_open(uuid,integer,uuid,text)', 'execute') as release_authenticated, -- t
-  has_function_privilege('authenticated', 'public.authorize_document_file_approval_read(uuid,uuid,uuid,uuid,integer)', 'execute') as approval_read_authenticated, -- t
-  has_function_privilege('authenticated', 'public.file_view_check_binding(uuid,uuid,uuid,uuid,integer)', 'execute') as check_binding_authenticated, -- f
+  (select count(*) from tb where relrowsecurity) as tables_with_rls,                                                                 -- 3
+  (select count(*) from pg_policies where schemaname = 'public' and tablename in (select relname from tb)) as table_policies,        -- 0
+  (select count(*) from tb, unnest(array['anon','authenticated','service_role']) r, unnest(array['select','insert','update','delete']) pr
+    where has_table_privilege(r, tb.oid, pr)) as client_table_privileges,                                                            -- 0: no client role, and not the service role, may read or write the three tables
+  (select count(*) from fn where kind = 'caller'    and has_function_privilege('authenticated', oid, 'execute')) as caller_authenticated,     -- 6
+  (select count(*) from fn where kind = 'caller'    and has_function_privilege('anon',          oid, 'execute')) as caller_anon,              -- 0
+  (select count(*) from fn where kind = 'caller'    and has_function_privilege('service_role',  oid, 'execute')) as caller_service_role,      -- 0: the server connection cannot start a confirmation or an open
+  (select count(*) from fn where kind = 'attesting' and has_function_privilege('service_role',  oid, 'execute')) as attesting_service_role,   -- 3
+  (select count(*) from fn where kind = 'attesting' and has_function_privilege('authenticated', oid, 'execute')) as attesting_authenticated,  -- 0: a signed-in client cannot attest a digest, a mismatch or a release
+  (select count(*) from fn where kind = 'attesting' and has_function_privilege('anon',          oid, 'execute')) as attesting_anon,           -- 0
+  (select count(*) from fn, unnest(array['anon','authenticated','service_role']) r
+    where kind = 'internal' and has_function_privilege(r, fn.oid, 'execute')) as internal_reachable,                                 -- 0
+  (select count(*) from fn, unnest(array['anon','authenticated']) r
+    where 'p_content_sha256' = any(coalesce(proargnames, '{}')) and has_function_privilege(r, fn.oid, 'execute')) as digest_arguments_clients_can_reach, -- 0
+  (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public'
+    and p.proname in ('allow_document_file_view','authorize_document_file_approval_read','confirm_document_file_open')) as superseded_routines, -- 0
   (select pg_get_constraintdef(oid) like '%content_mismatch%' from pg_constraint where conname = 'document_file_view_approvals_reason') as mismatch_reason_known; -- t
 ```
 
@@ -183,6 +226,7 @@ A migration that cannot do that is blocked.
 |---|---|
 | The acceptance cases 1–29 at the database, including a direct table write and two racing connections | `npm run verify:vault-file-viewing` — a throwaway local Postgres, synthetic people |
 | Each rule can fail: every deliberately broken copy of 0072 in the mutant set fails that verification | `node scripts/verifyVaultFileViewing.mjs --mutants` |
+| A signed-in client cannot attest a digest, a content mismatch or a release, and the server connection cannot act without a row a person's own session created | the same verification, through role-switched sessions (`set role authenticated` / `anon` / `service_role`) under Supabase-style default privileges |
 | Zero bytes on every refusal; one identical refusal; the gate runs before any storage read; reads are bounded before and during buffering | `test/vaultFileViewing.test.ts` (scripted database and bucket) |
 | The documents list loads on a database without 0072 | `test/vaultDocumentsOpenHint.test.ts` |
 | Anything on a deployed project | **NOT EXERCISED.** 0072 is applied nowhere |
@@ -193,12 +237,12 @@ A migration that cannot do that is blocked.
 
 ## Rollback
 
-`rollback-0072` removes file viewing entirely. **Every recorded approval is deleted with the table**, and
+`rollback-0072` removes file viewing entirely. **Every recorded approval, confirmation and open attempt is deleted with its table**, and
 each document's file version is forgotten. The deployed code keeps working: the list marks nothing openable
 and every open is refused. Nothing else in the database is touched.
 
 ```sql
--- rollback-0072 (removes the rules, the routines, the approvals table and the version column)
+-- rollback-0072 (removes the rules, the routines, the three tables and the version column)
 begin;
 drop trigger if exists documents_file_view_rule         on public.documents;
 drop trigger if exists documents_file_version           on public.documents;
@@ -206,21 +250,32 @@ drop trigger if exists access_grants_file_view_rule     on public.access_grants;
 drop trigger if exists estate_lifecycle_file_view_rule  on public.estate_lifecycle;
 drop function if exists public.document_file_view_state(uuid);
 drop function if exists public.document_file_view_hints(uuid);
+drop function if exists public.release_document_file_open(uuid, text);
 drop function if exists public.release_document_file_open(uuid, integer, uuid, text);
 drop function if exists public.confirm_document_file_open(uuid, integer);
 drop function if exists public.authorize_document_file_open(uuid);
+drop function if exists public.file_open_resolve(uuid, uuid);
 drop function if exists public.file_open_resolve(uuid);
 drop function if exists public.turn_off_document_file_view(uuid);
+drop function if exists public.complete_document_file_view_allow(uuid, text);
+drop function if exists public.authorize_document_file_view_allow(uuid);
+drop function if exists public.attest_document_file_view_confirmation(uuid, text);
+drop function if exists public.begin_document_file_view_confirmation(uuid, uuid, uuid, uuid, integer);
 drop function if exists public.allow_document_file_view(uuid, uuid, uuid, uuid, integer, text);
 drop function if exists public.allow_document_file_view(uuid, integer, text);
 drop function if exists public.authorize_document_file_approval_read(uuid, uuid, uuid, uuid, integer);
+drop function if exists public.file_view_check_binding(uuid, uuid, uuid, uuid, uuid, integer);
 drop function if exists public.file_view_check_binding(uuid, uuid, uuid, uuid, integer);
+drop function if exists public.file_view_audit(uuid, text, uuid, uuid, jsonb);
+drop function if exists public.file_view_owner_is(uuid, uuid);
 drop function if exists public.estate_lifecycle_file_view_rule();
 drop function if exists public.access_grants_file_view_rule();
 drop function if exists public.documents_file_view_rule();
 drop function if exists public.file_view_end_ineligible(uuid);
 drop function if exists public.file_view_eligible(uuid);
 drop function if exists public.file_view_take_locks(uuid);
+drop table    if exists public.document_file_open_attempts;
+drop table    if exists public.document_file_view_confirmations;
 drop table    if exists public.document_file_view_approvals;
 drop function if exists public.document_file_view_approvals_guard();
 drop function if exists public.documents_file_version();
