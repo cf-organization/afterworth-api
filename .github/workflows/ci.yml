@@ -105,6 +105,18 @@ jobs:
       - name: Vault file viewing (container)
         run: npm run verify:vault-file-viewing
 
+      # Asset leads (migration 0073). Builds a throwaway Postgres from db/bootstrap + 0064–0069, 0071,
+      # 0072 + 0073 and proves through role-switched sessions: who sees which lead and which KEYS each
+      # copy has (absence, not null); that the complete discovery and readiness payloads are
+      # byte-identical while a lead is reported, investigated, given evidence, assigned or dismissed,
+      # change by exactly one asset on verification, and are unchanged by a recovery; who may act in
+      # which state; that no client role can reach the three tables or the internal routines; that
+      # nothing works before release; and — with two connections and an observed wait — that two
+      # verifications, two recoveries and a verification racing a dismissal are ordered. It then runs
+      # every SQL block in docs/asset-leads.md verbatim, including the rollback. Exits 2 without Docker.
+      - name: Asset leads (container)
+        run: npm run verify:asset-leads
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:
