@@ -48,6 +48,11 @@ function was added.
   there was an approval to end. A dialog opened earlier, a reference already answered "already allowed",
   or a delayed request cannot bring file viewing back after the owner turned it off. A confirmation
   prepared after the Turn off is a new decision and works.
+- **The Allow gate decides under the estate lock too.** `authorize_document_file_view_allow` takes the
+  same lock as Turn off and the completion, reads the reference again after it is held, and answers
+  `already_allowed` only if its own transaction spent the reference (exactly one row). A Turn off that
+  got there first leaves the reference refused; two submissions of one reference cannot both be
+  acknowledged. The lock is held only for that database decision — the storage read happens after it.
 - **Expiry is asked again after the estate lock is held.** A completion that waited for the lock past the
   reference's expiry records nothing.
 - **Preparing for a person who is already allowed issues no reference** (`result: already_allowed`).

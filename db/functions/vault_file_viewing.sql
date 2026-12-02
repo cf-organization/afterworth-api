@@ -532,6 +532,12 @@ grant  execute on function public.attest_document_file_view_confirmation(uuid, t
 -- the reference must be theirs, attested, unused and unexpired, and everything it names must still
 -- hold. Hands the API the stored object for the SECOND read. One answer —
 -- `file_view_confirmation_invalid` — for unknown, somebody else's, unattested, used and expired.
+-- ★ THE DECISION IS MADE UNDER THE ESTATE LOCK — the same lock Turn off, the completion and every
+--   ending rule take. The reference is read AGAIN after the lock is held, so this cannot answer from a
+--   picture that a Turn off (or another submission of the same reference) was in the middle of changing.
+--   The lock lasts only for this statement's transaction; the storage read happens after it is gone.
+-- ★ "ALREADY ALLOWED" IS AN ANSWER, AND IT IS GIVEN ONLY BY THE TRANSACTION THAT SPENDS THE REFERENCE:
+--   the spending UPDATE must change exactly one row, or the answer is the refusal.
 create or replace function public.authorize_document_file_view_allow(p_confirmation_id uuid)
  returns table (storage_path text, stored_size_bytes bigint, max_upload_bytes bigint, already_allowed boolean)
  language plpgsql
@@ -546,24 +552,42 @@ declare
   v_path text;
   v_size bigint;
   v_max  bigint;
+  v_spent integer;
 begin
   if v_uid is null then raise exception 'auth_required' using errcode = '42501'; end if;
+  -- A first look, with no lock, only to learn which estate this is about — and so that somebody the
+  -- reference does not belong to cannot queue on an estate's lock.
   select * into c from public.document_file_view_confirmations where id = p_confirmation_id;
+  if not found or c.requested_by_user_id is distinct from v_uid then
+    raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';
+  end if;
+
+  perform public.file_view_take_locks(c.estate_id);
+  -- AFTER the lock: the reference itself, read again — still theirs, attested, and unexpired NOW.
+  select * into c from public.document_file_view_confirmations where id = p_confirmation_id for update;
   if not found or c.requested_by_user_id is distinct from v_uid or c.attested_at is null
-     or c.used_at is not null or c.expires_at <= clock_timestamp() then
+     or c.expires_at <= clock_timestamp() then
     raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';
   end if;
   g := public.file_view_check_binding(v_uid, c.estate_id, c.document_id, c.grantee_user_id, c.grant_id, c.file_version);
   if exists (select 1 from public.document_file_view_approvals a
               where a.document_id = g.document_id and a.grantee_user_id = g.grantee_user_id and a.ended_at is null) then
     -- ★ "Already allowed" is an ANSWER to this reference, and an answer spends it — here, in the same
-    --   statement that answers. Otherwise it could be presented again after a Turn off and record a
-    --   new approval the owner never confirmed.
+    --   transaction that answers. Only an UNUSED reference can be spent; if this statement did not
+    --   spend exactly one, somebody else already had the answer and this is the refusal.
     update public.document_file_view_confirmations
        set used_at = clock_timestamp(), outcome = 'already_allowed'
      where id = c.id and used_at is null;
+    get diagnostics v_spent = row_count;
+    if v_spent <> 1 then
+      raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';
+    end if;
     return query select null::text, null::bigint, null::bigint, true;
     return;
+  end if;
+  -- Not already allowed: the reference goes on to the second read only if nothing has spent it.
+  if c.used_at is not null then
+    raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';
   end if;
   select d.storage_path into v_path from public.documents d where d.id = g.document_id;
   select case when o.metadata->>'size' ~ '^[0-9]{1,18}$' then (o.metadata->>'size')::bigint end into v_size
