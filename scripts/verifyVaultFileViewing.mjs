@@ -72,7 +72,7 @@ if (process.argv.includes('--mutants')) {
     // NOT a mutant: removing the completion's OWN ownership check (the one before the lock) changes no
     // outcome — the binding check after the lock refuses the same person. It exists so somebody who is not
     // the owner cannot queue on an estate's lock. Recorded as an EQUIVALENT mutant for outcomes.
-    ['Allow looks at the binding BEFORE the lock and not after', (s) => s.replace("perform public.file_view_take_locks(c.estate_id);\n  -- AFTER the locks: ownership, the five-part binding, eligibility and the version, all asked again.\n  g := public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,\n                                      c.grantee_user_id, c.grant_id, c.file_version);", "g := public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,\n                                      c.grantee_user_id, c.grant_id, c.file_version);\n  perform public.file_view_take_locks(c.estate_id);")],
+    ['Allow looks at the binding BEFORE the lock and not after', (s) => s.replace("  perform public.file_view_take_locks(c.estate_id);\n  -- AFTER the locks: the reference itself", "  g := public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,\n                                      c.grantee_user_id, c.grant_id, c.file_version);\n  perform public.file_view_take_locks(c.estate_id);\n  -- AFTER the locks: the reference itself").replace("  -- AFTER the locks: ownership, the five-part binding, eligibility and the version, all asked again.\n  g := public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,\n                                      c.grantee_user_id, c.grant_id, c.file_version);\n", "")],
     ['the confirmation is not bound to the estate', (s) => s.replace("if g.estate_id is distinct from p_estate_id\n     or g.document_id", "if g.document_id")],
     ['the confirmation is not bound to the document', (s) => s.replace("\n     or g.document_id is distinct from p_document_id\n", "\n")],
     ['the confirmation is not bound to the person', (s) => s.replace("\n     or g.grantee_user_id is distinct from p_grantee_user_id then\n    raise exception 'file_view_binding_changed'", " then\n    raise exception 'file_view_binding_changed'")],
@@ -95,6 +95,14 @@ if (process.argv.includes('--mutants')) {
     ['an unattested confirmation passes the Allow gate', (s) => s.replace("or c.requested_by_user_id is distinct from v_uid or c.attested_at is null\n", "or c.requested_by_user_id is distinct from v_uid\n")],
     ['a reference passes the Allow gate for somebody who did not ask for it', (s) => s.replace("if not found or c.requested_by_user_id is distinct from v_uid or c.attested_at is null\n", "if not found or c.attested_at is null\n")],
     ['a digest can be attested twice', (s) => s.replace("if not found or c.used_at is not null or c.attested_at is not null or c.expires_at <= clock_timestamp() then", "if not found or c.used_at is not null or c.expires_at <= clock_timestamp() then")],
+    // ── single use on every answer; Turn off; after the lock ──
+    ['"already allowed" at the gate does not spend the reference', (s) => s.replace("set used_at = clock_timestamp(), outcome = 'already_allowed'\n     where id = c.id and used_at is null;", "set used_at = clock_timestamp(), outcome = 'already_allowed'\n     where false;")],
+    ['"already allowed" at the completion does not spend the reference', (s) => s.replace("set used_at = clock_timestamp(), outcome = 'already_allowed' where id = c.id;", "set used_at = null where id = c.id;")],
+    ['Turn off leaves outstanding confirmations usable', (s) => s.replace("set used_at = clock_timestamp(), outcome = 'turned_off'\n   where grant_id = p_grant_id and used_at is null;", "set used_at = clock_timestamp(), outcome = 'turned_off'\n   where false;")],
+    ['Turn off spends confirmations only when there was an approval to end', (s) => s.replace("  returning id into v_id;\n  update public.document_file_view_confirmations\n     set used_at = clock_timestamp(), outcome = 'turned_off'", "  returning id into v_id;\n  if v_id is null then return 'already_off'; end if;\n  update public.document_file_view_confirmations\n     set used_at = clock_timestamp(), outcome = 'turned_off'")],
+    ['Turn off spends every confirmation in the estate, not just that grant\'s', (s) => s.replace("set used_at = clock_timestamp(), outcome = 'turned_off'\n   where grant_id = p_grant_id and used_at is null;", "set used_at = clock_timestamp(), outcome = 'turned_off'\n   where estate_id = g.estate_id and used_at is null;")],
+    ['the reference is validated BEFORE the estate lock and not after', (s) => s.replace("  select * into c from public.document_file_view_confirmations where id = p_confirmation_id;\n  if not found then\n    raise exception 'file_view_confirmation_invalid'", "  select * into c from public.document_file_view_confirmations where id = p_confirmation_id;\n  if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then\n    raise exception 'file_view_confirmation_invalid'").replace("  select * into c from public.document_file_view_confirmations where id = p_confirmation_id for update;\n  if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then\n    raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';\n  end if;\n  -- AFTER the locks: ownership", "  select * into c from public.document_file_view_confirmations where id = p_confirmation_id for update;\n  if not found then\n    raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';\n  end if;\n  -- AFTER the locks: ownership")],
+    ['expiry is asked before the estate lock and not again after it', (s) => s.replace("  select * into c from public.document_file_view_confirmations where id = p_confirmation_id;\n  if not found then\n    raise exception 'file_view_confirmation_invalid'", "  select * into c from public.document_file_view_confirmations where id = p_confirmation_id;\n  if not found or c.expires_at <= clock_timestamp() then\n    raise exception 'file_view_confirmation_invalid'").replace("  if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then\n    raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';\n  end if;\n  -- AFTER the locks: ownership", "  if not found or c.attested_at is null or c.used_at is not null then\n    raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';\n  end if;\n  -- AFTER the locks: ownership")],
     // ── who may attest, and on whose authority ──
     ['a signed-in client may attest a digest', (s) => s.replace("revoke execute on function public.attest_document_file_view_confirmation(uuid, text) from public, anon, authenticated;", "revoke execute on function public.attest_document_file_view_confirmation(uuid, text) from public, anon;")],
     ['a signed-in client may complete an Allow with a digest of their choosing', (s) => s.replace("revoke execute on function public.complete_document_file_view_allow(uuid, text) from public, anon, authenticated;", "revoke execute on function public.complete_document_file_view_allow(uuid, text) from public, anon;")],
@@ -528,6 +536,33 @@ try {
   check(isRef(refRep) && gate(OWNER, refRep) === 'refused:file_view_file_changed' && complete(refRep, SHA('a')) === 'refused:file_view_file_changed' && live(G_R2) === '0', '★ a reference prepared for version 1 is refused once the file is version 2 — by the gate and by the completion');
   check(Number(q(`select extract(epoch from (expires_at - created_at)) from public.document_file_view_confirmations where id = '${refB}'`)) > 590 && Number(q(`select extract(epoch from (expires_at - created_at)) from public.document_file_view_confirmations where id = '${refB}'`)) < 610, 'a reference lasts ten minutes');
 
+  // ══ single use on EVERY answer; Turn off is the last word ══
+  say('\n── a reference is spent by every answer, and Turn off spends the outstanding ones ──');
+  reset(); putObject(vault(DOC1));
+  const usedAs = (ref) => q(`select coalesce(outcome, '-') || '|' || (used_at is not null) from public.document_file_view_confirmations where id = '${ref}'`);
+  const sA = prepare(OWNER, G_R1, 1), sX = prepare(OWNER, G_R1, 1), sC = prepare(OWNER, G_R1, 1);
+  check([sA, sX, sC].every(isRef) && gate(OWNER, sC).endsWith('|false') && gate(OWNER, sX).endsWith('|false') && complete(sX, SHA('a')) === 'allowed', 'precondition: three confirmations for Riley are outstanding; one is used to allow her');
+  check(gate(OWNER, sA) === '-|-|-|true' && usedAs(sA) === 'already_allowed|true', '★ a reference answered "already allowed" AT THE GATE is spent by that answer');
+  check(gate(OWNER, sA) === 'refused:file_view_confirmation_invalid', '  …presenting it again is refused');
+  check(complete(sC, SHA('a')) === 'already_allowed' && usedAs(sC) === 'already_allowed|true' && gate(OWNER, sC) === 'refused:file_view_confirmation_invalid', '★ a reference answered "already allowed" BY THE COMPLETION is spent by that answer');
+  const nConf = q(`select count(*) from public.document_file_view_confirmations`);
+  check(begin(OWNER, G_R1, 1) === '-|-|-|-|true' && q(`select count(*) from public.document_file_view_confirmations`) === nConf, '★ preparing for a person who is already allowed issues NO reference (no row is created)');
+  check(turnOff(OWNER, G_R1) === 'turned_off' && complete(sA, SHA('a')) === 'refused:file_view_confirmation_invalid' && complete(sC, SHA('a')) === 'refused:file_view_confirmation_invalid' && live(G_R1) === '0' && isRefused(open(RILEY, DOC1)),
+    '★ after Turn off, a reference that was acknowledged as "already allowed" cannot restore access — not even on the server connection');
+  // outstanding confirmations from BEFORE a Turn off
+  reset(); putObject(vault(DOC1));
+  const oldAttested = prepare(OWNER, G_R1, 1), oldBare = begin(OWNER, G_R1, 1).split('|')[0], otherGrant = prepare(OWNER, G_S1, 1);
+  check(allow(OWNER, G_R1, 1) === 'allowed' && usedAs(oldAttested) === '-|false' && usedAs(oldBare) === '-|false', 'precondition: Riley is allowed, and two earlier confirmations for her grant (one attested, one not) are still outstanding');
+  const off0 = audits('document.file_view_allowed');
+  check(turnOff(OWNER, G_R1) === 'turned_off' && usedAs(oldAttested) === 'turned_off|true' && usedAs(oldBare) === 'turned_off|true', '★ Turn off spends every outstanding confirmation for that grant');
+  check(q(`select metadata->>'confirmations_spent' from public.audit_logs where action = 'document.file_view_turned_off' order by id desc limit 1`) === '2', '  …and says how many in its audit record');
+  check(gate(OWNER, oldAttested) === 'refused:file_view_confirmation_invalid' && complete(oldAttested, SHA('a')) === 'refused:file_view_confirmation_invalid' && attest(oldBare, SHA('a')) === 'refused:file_view_confirmation_invalid'
+     && live(G_R1) === '0' && audits('document.file_view_allowed') === off0 && isRefused(open(RILEY, DOC1)), '★ an outstanding confirmation from before the Turn off cannot restore access: gate, completion and attestation all refuse, and nothing is approved');
+  check(usedAs(otherGrant) === '-|false' && gate(OWNER, otherGrant).endsWith('|false'), '  …while a confirmation for ANOTHER person\'s grant is untouched');
+  check(allow(OWNER, G_R1, 1) === 'allowed' && open(RILEY, DOC1).startsWith('grantee:1'), '★ a confirmation prepared AFTER the Turn off is a new decision: it is honoured, and Riley opens');
+  const idle = prepare(OWNER, G_PRO, 1);
+  check(turnOff(OWNER, G_PRO) === 'already_off' && usedAs(idle) === 'turned_off|true' && complete(idle, SHA('a')) === 'refused:file_view_confirmation_invalid' && live(G_PRO) === '0', '★ Turn off with nothing to end still spends the outstanding confirmations for that grant');
+
   // ══ the server connection is not the authorization ══
   say('\n── the API\'s server connection can attest, and can do nothing a person\'s own session did not start ──');
   reset(); putObject(vault(DOC1));
@@ -700,11 +735,114 @@ try {
   await V.run('rollback');
   must(psql(`update public.estates set owner_id = '${OWNER}' where id = '${ESTATE}';`), 'ownership restored');
   check(complete(refR2, SHA('a')) === 'allowed', 'positive control: with ownership back, the same reference is honoured');
+  // ★ Turn off wins a race with a completion that is already waiting
+  reset(); putObject(vault(DOC1));
+  const raceRef = prepare(OWNER, G_R1, 1);
+  check(isRef(raceRef) && gate(OWNER, raceRef).endsWith('|false'), 'precondition: a confirmation passed the Allow gate before the owner turned file viewing off');
+  await O.run('begin'); const offAns = await O.run(`select public.turn_off_document_file_view('${G_R1}')`);
+  done = false; const pV5 = V.start(completeSql(raceRef, SHA('a'))).then((v) => { done = true; return v; });
+  await sleep(1200);
+  const waited5 = !done; await O.run('commit'); const ansV5 = await pV5;
+  check(waited5 && /already_off/.test(offAns) && /file_view_confirmation_invalid/.test(ansV5) && live(G_R1) === '0', `★ Turn off first, a delayed completion second: the completion WAITED, looked at its reference again after the lock, found it spent, and approved nothing (${ansV5.split('\n').pop()})`);
+  await V.run('rollback');
+  // ★ the reference expires WHILE the completion waits for the estate lock
+  const expRef = prepare(OWNER, G_S1, 1);
+  const allowed0 = audits('document.file_view_allowed');
+  must(psql(`update public.document_file_view_confirmations set expires_at = clock_timestamp() + interval '3 seconds' where id = '${expRef}';`), 'verification only: the reference is given three seconds to live');
+  await P.run('begin'); await P.run(`update public.access_grants set updated_at = now() where id = '${G_S1}'`);   // holds the estate lock
+  check(gate(OWNER, expRef).endsWith('|false'), 'precondition: the reference is still valid when Allow is pressed (it passes the gate)');
+  done = false; const pV6 = V.start(completeSql(expRef, SHA('a'))).then((v) => { done = true; return v; });
+  await sleep(4500);
+  const waited6 = !done; const expiredByNow = q(`select expires_at <= clock_timestamp() from public.document_file_view_confirmations where id = '${expRef}'`) === 't';
+  await P.run('commit'); const ansV6 = await pV6;
+  check(waited6 && expiredByNow && /file_view_confirmation_invalid/.test(ansV6) && live(G_S1) === '0' && audits('document.file_view_allowed') === allowed0 && q(`select used_at is null from public.document_file_view_confirmations where id = '${expRef}'`) === 't',
+    `★ the reference expired while the completion waited for the lock: expiry is asked AGAIN after the lock — no approval, no "allowed" event (${ansV6.split('\n').pop()})`);
+  await V.run('rollback');
   O.end(); V.end(); P.end();
+
+  // ══ THROUGH THE API LIBRARY, AGAINST THIS DATABASE ══
+  // lib/vault/fileViewing.ts itself — prepare, allow, turn off, open — with its two connections wired to
+  // real role-switched sessions here (the caller: `authenticated` + that person; the server: `service_role`
+  // with nobody signed in) and a scripted bucket. Nothing is faked about WHO may do what.
+  say('\n── through the API library and the real database: a spent or outdated reference cannot restore access ──');
+  const api = await import(join(ROOT, 'lib/vault/fileViewing.ts'));
+  const { createHash } = await import('node:crypto');
+  const SCALAR = new Set(['turn_off_document_file_view', 'attest_document_file_view_confirmation', 'complete_document_file_view_allow', 'release_document_file_open']);
+  const callDb = (head, fn, args) => new Promise((resolveCall) => {
+    const named = Object.entries(args).map(([k, v]) => `${k} => ${v === null ? 'null' : typeof v === 'number' ? v : lit(v)}`).join(', ');
+    const sql = `${head}\n\\echo <<R>>\n${SCALAR.has(fn) ? `select to_json(public.${fn}(${named}))` : `select coalesce(json_agg(t), '[]'::json) from public.${fn}(${named}) t`};`;
+    const p = spawn('docker', ['exec', '-i', CONTAINER, 'psql', '-U', 'postgres', '-X', '-q', '-tA', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-f', '-']);
+    let out = '', err = '';
+    p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { err += d; });
+    p.on('close', (code) => {
+      if (code !== 0) { const m = /ERROR:\s+([0-9A-Z]{5}):\s+(.*)/.exec(err); resolveCall({ data: null, error: { code: m ? m[1] : 'XX000', message: m ? m[2] : err.slice(0, 200) } }); return; }
+      resolveCall({ data: JSON.parse(out.slice(out.indexOf('<<R>>') + 5).trim()), error: null });
+    });
+    p.stdin.end(sql);
+  });
+  const bucket = new Map();
+  const BYTES = (seed) => { const b = new Uint8Array(1024); for (let i = 0; i < b.length; i++) b[i] = (i * 31 + seed) % 251; return b; };
+  const apiCalls = [];
+  const apiDeps = (uid) => ({
+    rpc: (fn, args) => { apiCalls.push(`caller:${fn}`); return callDb(`select set_config('app.uid', '${uid}', false);\nset role authenticated;`, fn, args); },
+    serviceRpc: (fn, args) => { apiCalls.push(`server:${fn}`); return callDb(`select set_config('app.uid', '', false);\nset role service_role;`, fn, args); },
+    openObject: async (path) => { const b = bucket.get(path); return b ? { declaredLength: b.byteLength, body: new Blob([b]).stream() } : null; },
+    sha256Hex: async (bytes) => createHash('sha256').update(bytes).digest('hex'),
+  });
+  const bindingFor = (g) => { const b = bindingOf(g); return { estateId: b.estate, documentId: b.doc, granteeUserId: b.person, grantId: g, fileVersion: 1 }; };
+  const body = async (res) => { const j = await res.json().catch(() => ({})); return `${res.status}:${j.result ?? j.error ?? '?'}`; };
+  const apiPrepare = async (g) => { const res = await api.prepareDocumentFileView(apiDeps(OWNER), bindingFor(g)); const j = await res.json(); return res.status === 200 && j.result === 'ready' ? j.confirmationRef : `${res.status}:${j.result ?? j.error}`; };
+  const apiAllow = async (ref, uid = OWNER) => body(await api.allowDocumentFileView(apiDeps(uid), ref));
+  const apiTurnOff = async (g) => body(await api.turnOffDocumentFileView(apiDeps(OWNER), g));
+  const apiOpen = async (uid, d) => { const res = await api.openDocumentFile(apiDeps(uid), d); if (res.status !== 200) return `${res.status}`; const got = new Uint8Array(await res.arrayBuffer()); return `200:${createHash('sha256').update(got).digest('hex')}`; };
+  const fresh = (seed) => { reset(); putObject(vault(DOC1)); bucket.clear(); bucket.set(vault(DOC1), BYTES(seed)); apiCalls.length = 0; return createHash('sha256').update(BYTES(seed)).digest('hex'); };
+
+  // positive control first: the whole legitimate path, through the library
+  const dg1 = fresh(1);
+  const pc = await apiPrepare(G_R1);
+  check(isRef(pc) && await apiAllow(pc) === '200:allowed' && await apiOpen(RILEY, DOC1) === `200:${dg1}` && q(`select content_sha256 from public.document_file_view_approvals where grant_id = '${G_R1}' and ended_at is null`) === dg1,
+    'positive control — prepare, Allow and Riley\'s open all succeed through the library; the approval carries the digest of the bytes the server read, and Riley receives exactly those bytes');
+  check(apiCalls.join(',') === ['caller:begin_document_file_view_confirmation', 'server:attest_document_file_view_confirmation', 'caller:authorize_document_file_view_allow', 'server:complete_document_file_view_allow', 'caller:authorize_document_file_open', 'server:release_document_file_open'].join(','),
+    '  …with each routine reached on the connection it belongs to (the database would have refused any other)');
+  check(await apiPrepare(G_R1) === '200:already_allowed' && await apiAllow(pc) === '409:file_view_confirmation_invalid', '  …preparing again issues no reference, and the used reference is refused');
+
+  // RUN 1 — a reference acknowledged as already_allowed cannot later restore access after Turn off
+  fresh(2);
+  const r1a = await apiPrepare(G_R1), r1b = await apiPrepare(G_R1);
+  const run1 = [await apiAllow(r1b), await apiAllow(r1a), await apiOpen(RILEY, DOC1).then((v) => v.slice(0, 3)), await apiTurnOff(G_R1), await apiAllow(r1a), await apiOpen(RILEY, DOC1)];
+  check(isRef(r1a) && isRef(r1b) && run1.join(' | ') === '200:allowed | 200:already_allowed | 200 | 200:turned_off | 409:file_view_confirmation_invalid | 404' && live(G_R1) === '0',
+    `★ RUN 1 — a reference acknowledged as "already allowed", presented again after Turn off, does NOT restore access: ${run1.join(' | ')}; no live approval`);
+  check(q(`select count(*) from public.document_file_view_approvals where grant_id = '${G_R1}'`) === '1' && q(`select count(*) from public.audit_logs where action = 'document.file_view_allowed' and target_id = '${DOC1}' and created_at >= (select min(created_at) from public.document_file_view_confirmations)`) === '1', '  …exactly one approval was ever recorded in this run, and exactly one "allowed" event');
+
+  // RUN 2 — an outstanding confirmation from before Turn off cannot restore access; a fresh one can
+  const dg3 = fresh(3);
+  const r2old = await apiPrepare(G_R1), r2use = await apiPrepare(G_R1);
+  const run2 = [await apiAllow(r2use), await apiTurnOff(G_R1), await apiAllow(r2old), await apiOpen(RILEY, DOC1)];
+  const liveAfterOld = live(G_R1);
+  const r2new = await apiPrepare(G_R1);
+  const run2b = [await apiAllow(r2new), await apiOpen(RILEY, DOC1)];
+  check(isRef(r2old) && isRef(r2use) && run2.join(' | ') === '200:allowed | 200:turned_off | 409:file_view_confirmation_invalid | 404' && liveAfterOld === '0',
+    `★ RUN 2a — a confirmation left outstanding from before the Turn off does NOT restore access: ${run2.join(' | ')}; no live approval`);
+  check(isRef(r2new) && r2new !== r2old && run2b.join(' | ') === `200:allowed | 200:${dg3}` && live(G_R1) === '1', `★ RUN 2b — a confirmation prepared AFTER the Turn off does: ${run2b.map((v) => v.slice(0, 11)).join(' | ')}; one live approval`);
+
+  // RUN 3 — a confirmation that expires while waiting for the lock records no approval
+  fresh(4);
+  const run3Ref = await apiPrepare(G_R1);
+  const allowedBefore3 = audits('document.file_view_allowed');
+  must(psql(`update public.document_file_view_confirmations set expires_at = clock_timestamp() + interval '4 seconds' where id = '${run3Ref}';`), 'verification only: the reference is given four seconds to live');
+  const H = await new Session().init();
+  await H.run('begin'); await H.run(`update public.access_grants set updated_at = now() where id = '${G_R1}'`);   // a second connection holds the estate lock
+  let done3 = false; const pending3 = apiAllow(run3Ref).then((v) => { done3 = true; return v; });
+  await sleep(6000);
+  const waiting3 = !done3; const expired3 = q(`select expires_at <= clock_timestamp() from public.document_file_view_confirmations where id = '${run3Ref}'`) === 't';
+  const reachedCompletion = apiCalls.includes('server:complete_document_file_view_allow');
+  await H.run('commit'); const ans3 = await pending3; H.end();
+  check(isRef(run3Ref) && waiting3 && expired3 && reachedCompletion && ans3 === '409:file_view_confirmation_invalid' && q(`select count(*) from public.document_file_view_approvals where grant_id = '${G_R1}'`) === '0' && audits('document.file_view_allowed') === allowedBefore3 && await apiOpen(RILEY, DOC1) === '404',
+    `★ RUN 3 — the reference passed the gate, the file was read, the completion WAITED for the estate lock past the expiry, and on release it recorded nothing: ${ans3}; no approval row, no "allowed" event, Riley still refused`);
 
   // ══ the runbook's own SQL ══
   say('\n── the runbook: postcheck, rollback, and applying again ──');
-  const POST_EXPECTED = '21|5|3|0|0|6|0|0|3|0|0|0|0|0|t';
+  const POST_EXPECTED = '21|5|3|0|0|6|0|0|3|0|0|0|0|0|t|t';
   const postcheck = () => { const c = firstRow(runbookSql('postcheck-0072')).split('|'); c.splice(2, 1); return c.join('|'); };   // column 3 (documents not at version 1) depends on the fixture; asserted separately
   check(postcheck() === POST_EXPECTED, `the runbook postcheck answers as documented: ${postcheck()}`);
   check(firstRow(runbookSql('preflight-0072')).split('|')[1] === '21', 'the preflight reports 0072 as already applied (21)');

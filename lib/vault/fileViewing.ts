@@ -30,6 +30,9 @@
  *            everything it names still true); the object is read AGAIN and hashed; the completing
  *            routine compares that digest with the attested one under the estate lock. Changed bytes
  *            are refused even when the path, the version and the five identities are unchanged.
+ *   A reference is SINGLE USE: every answer to an Allow spends it — `allowed`, `already_allowed`
+ *   and changed bytes — and the owner turning file viewing off spends every outstanding one for that
+ *   grant. A spent, expired or foreign reference is one answer: `409 file_view_confirmation_invalid`.
  *
  * ── who may attest ───────────────────────────────────────────────────────────────────────────────
  *   A digest, a content mismatch and a release are stated ONLY through `serviceRpc` — routines a

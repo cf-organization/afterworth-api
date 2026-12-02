@@ -266,8 +266,11 @@ create trigger estate_lifecycle_file_view_rule
 -- of THOSE bytes onto the row BEFORE the dialog is shown. The row's id is the opaque reference the
 -- dialog carries. Allow presents the reference; the bytes are read AGAIN and must hash to the digest
 -- the row holds, even when the path, the version and all five identities are unchanged.
---   · single use: the first completed Allow under a reference spends it, whatever the answer;
---   · expires 10 minutes after it was requested;
+--   · single use: ANY answer to an Allow under a reference spends it — allowed, already allowed (at the
+--     gate or at the completion) or changed bytes;
+--   · the owner turning file viewing off spends every outstanding reference for that grant, so an
+--     earlier dialog or a delayed request cannot undo their latest decision;
+--   · expires 10 minutes after it was requested — asked again after the estate lock is held;
 --   · usable only by the person who requested it.
 create table if not exists public.document_file_view_confirmations (
   id                   uuid        not null default gen_random_uuid(),
@@ -289,7 +292,7 @@ create table if not exists public.document_file_view_confirmations (
   constraint document_file_view_confirmations_attested_pair check ((content_sha256 is null) = (attested_at is null)),
   constraint document_file_view_confirmations_used_pair check ((used_at is null) = (outcome is null)),
   constraint document_file_view_confirmations_outcome check (
-    outcome is null or outcome in ('allowed', 'already_allowed', 'content_changed'))
+    outcome is null or outcome in ('allowed', 'already_allowed', 'content_changed', 'turned_off'))
 );
 create index if not exists document_file_view_confirmations_estate
   on public.document_file_view_confirmations (estate_id);
@@ -553,6 +556,12 @@ begin
   g := public.file_view_check_binding(v_uid, c.estate_id, c.document_id, c.grantee_user_id, c.grant_id, c.file_version);
   if exists (select 1 from public.document_file_view_approvals a
               where a.document_id = g.document_id and a.grantee_user_id = g.grantee_user_id and a.ended_at is null) then
+    -- ★ "Already allowed" is an ANSWER to this reference, and an answer spends it — here, in the same
+    --   statement that answers. Otherwise it could be presented again after a Turn off and record a
+    --   new approval the owner never confirmed.
+    update public.document_file_view_confirmations
+       set used_at = clock_timestamp(), outcome = 'already_allowed'
+     where id = c.id and used_at is null;
     return query select null::text, null::bigint, null::bigint, true;
     return;
   end if;
@@ -580,6 +589,9 @@ grant  execute on function public.authorize_document_file_view_allow(uuid) to au
 --   the digest read now must equal the digest attested before the dialog was shown. `content_changed`
 --   records nothing but the finding; the owner must look again.
 -- The reference is spent by any answer this returns.
+-- ★ THE REFERENCE IS LOOKED AT AFTER THE ESTATE LOCK IS HELD, not before: unused, attested and — because
+--   the wait for the lock may have been long — unexpired NOW. Turn off takes the same lock and spends
+--   outstanding references under it, so a completion that waited behind a Turn off finds its own spent.
 create or replace function public.complete_document_file_view_allow(
   p_confirmation_id uuid,
   p_content_sha256  text
@@ -598,8 +610,9 @@ begin
   if p_content_sha256 is null or p_content_sha256 !~ '^[0-9a-f]{64}$' then
     raise exception 'invalid_request' using errcode = 'P0001';
   end if;
-  select * into c from public.document_file_view_confirmations where id = p_confirmation_id for update;
-  if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then
+  -- A first look, with no lock, only to learn which estate this is about.
+  select * into c from public.document_file_view_confirmations where id = p_confirmation_id;
+  if not found then
     raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';
   end if;
   -- Before the lock, so that somebody who is not the owner cannot queue on an estate's lock.
@@ -608,6 +621,11 @@ begin
   end if;
 
   perform public.file_view_take_locks(c.estate_id);
+  -- AFTER the locks: the reference itself — still there, attested, unused, and unexpired NOW.
+  select * into c from public.document_file_view_confirmations where id = p_confirmation_id for update;
+  if not found or c.attested_at is null or c.used_at is not null or c.expires_at <= clock_timestamp() then
+    raise exception 'file_view_confirmation_invalid' using errcode = 'P0001';
+  end if;
   -- AFTER the locks: ownership, the five-part binding, eligibility and the version, all asked again.
   g := public.file_view_check_binding(c.requested_by_user_id, c.estate_id, c.document_id,
                                       c.grantee_user_id, c.grant_id, c.file_version);
@@ -649,6 +667,10 @@ revoke execute on function public.complete_document_file_view_allow(uuid, text) 
 grant  execute on function public.complete_document_file_view_allow(uuid, text) to service_role;
 
 -- ── turn_off_document_file_view(grant) → text ───────────────────────────────────────────  [OWNER]
+-- Ends the live approval — and, under the same estate lock, SPENDS EVERY OUTSTANDING CONFIRMATION for
+-- this grant, whether or not there was an approval to end. Turning off is the owner's latest word: a
+-- dialog opened earlier, or a request that was delayed, cannot bring file viewing back. A confirmation
+-- requested AFTER this is a new decision and works as usual.
 create or replace function public.turn_off_document_file_view(p_grant_id uuid)
  returns text
  language plpgsql
@@ -659,6 +681,7 @@ declare
   v_uid uuid := auth.uid();
   g     public.access_grants%rowtype;
   v_id  uuid;
+  v_n   integer;
 begin
   if v_uid is null then raise exception 'auth_required' using errcode = '42501'; end if;
   select * into g from public.access_grants where id = p_grant_id;
@@ -671,13 +694,18 @@ begin
      set ended_at = clock_timestamp(), ended_reason = 'owner_turned_off'
    where grant_id = p_grant_id and ended_at is null
   returning id into v_id;
+  update public.document_file_view_confirmations
+     set used_at = clock_timestamp(), outcome = 'turned_off'
+   where grant_id = p_grant_id and used_at is null;
+  get diagnostics v_n = row_count;
   if v_id is null then
     return 'already_off';
   end if;
 
   perform public.write_audit('document.file_view_turned_off', 'documents', g.document_id, g.estate_id,
     jsonb_build_object('severity', 'medium', 'approval_id', v_id, 'grant_id', g.id,
-                       'grantee_user_id', g.grantee_user_id, 'via', 'turn_off_document_file_view'));
+                       'grantee_user_id', g.grantee_user_id, 'confirmations_spent', v_n,
+                       'via', 'turn_off_document_file_view'));
   return 'turned_off';
 end;
 $function$;

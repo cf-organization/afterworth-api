@@ -40,8 +40,17 @@ function was added.
 - **Changed bytes are refused even when nothing else changed.** Same path, same version, same five
   identities, different bytes: `409 file_view_content_changed`, nothing approved,
   `document.file_view_confirmation_content_changed` recorded. The owner must look again.
-- **A reference is single use and lasts 10 minutes.** Any answer from the completing routine spends it.
-  Unknown, somebody else's, unattested, used and expired are one answer: `409 file_view_confirmation_invalid`.
+- **A reference is single use and lasts 10 minutes.** Every answer to an Allow spends it: `allowed`,
+  `already_allowed` (whether the gate or the completing routine says so) and changed bytes. Unknown,
+  somebody else's, unattested, used, turned off and expired are one answer:
+  `409 file_view_confirmation_invalid`.
+- **Turn off spends every outstanding reference for that grant**, under the estate lock, whether or not
+  there was an approval to end. A dialog opened earlier, a reference already answered "already allowed",
+  or a delayed request cannot bring file viewing back after the owner turned it off. A confirmation
+  prepared after the Turn off is a new decision and works.
+- **Expiry is asked again after the estate lock is held.** A completion that waited for the lock past the
+  reference's expiry records nothing.
+- **Preparing for a person who is already allowed issues no reference** (`result: already_allowed`).
 - A grant reassigned to another person or document while the confirmation was open is refused with
   `file_view_binding_changed`; nothing is approved for somebody else.
 
@@ -198,7 +207,8 @@ select
     where 'p_content_sha256' = any(coalesce(proargnames, '{}')) and has_function_privilege(r, fn.oid, 'execute')) as digest_arguments_clients_can_reach, -- 0
   (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public'
     and p.proname in ('allow_document_file_view','authorize_document_file_approval_read','confirm_document_file_open')) as superseded_routines, -- 0
-  (select pg_get_constraintdef(oid) like '%content_mismatch%' from pg_constraint where conname = 'document_file_view_approvals_reason') as mismatch_reason_known; -- t
+  (select pg_get_constraintdef(oid) like '%content_mismatch%' from pg_constraint where conname = 'document_file_view_approvals_reason') as mismatch_reason_known, -- t
+  (select pg_get_constraintdef(oid) like '%turned_off%' from pg_constraint where conname = 'document_file_view_confirmations_outcome') as turn_off_spends_confirmations; -- t
 ```
 
 ## What the rule costs
