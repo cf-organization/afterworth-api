@@ -8,6 +8,12 @@
  * bytes, what a caller is and is not told about each attachment, that nothing about review ever
  * appears, that a read writes nothing, and that it answers for open and decided cases alike.
  *
+ * ★ THE DOCUMENT RULE IS HELD TO THE VAULT'S OWN CODE. For the same caller and document it runs the
+ *   Vault list's two reads under RLS and the Vault's own tier rule (lib/vault/documentDisclosure.ts,
+ *   the code api/vault/documents.ts calls), and requires the reader to say exactly the same — for every
+ *   pairing of a document grant tier with a category grant tier. Nothing there is a hand-written
+ *   expectation.
+ *
  * Cases are opened, evidence attached, cases cancelled, evidence reviewed and cases decided through the
  * REAL routines. Two things are verification-only and are NOT evidence of anything:
  *   · auth.uid() reads a session setting;
@@ -19,7 +25,7 @@
  * ★ EXITS 2 WITHOUT DOCKER. A runner that cannot execute this fails rather than passing.
  * ★ POSITIVE CONTROLS FIRST: a designee's populated read is proven before any refusal or null is believed.
  *
- * Usage: node scripts/verifyDeathEvidenceRead.mjs [--keep] [--migration <alternative 0074>] [--mutants [--only <text>]]
+ * Usage: node scripts/verifyDeathEvidenceRead.mjs [--keep] [--migration <alternative 0074>] [--mutants [--shard k/n] [--only <text>]]
  */
 import { readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -43,7 +49,15 @@ const RUNBOOK = join(ROOT, 'docs/death-evidence-read.md');
 const runbookSql = (marker) => { const m = [...readFileSync(RUNBOOK, 'utf8').matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]).filter((b) => b.startsWith(`-- ${marker}`)); if (m.length !== 1) throw new Error(`runbook block "${marker}" found ${m.length} times`); return m[0]; };
 
 const GATE = "if v_estate is null or not public.is_estate_executor(v_estate, v_uid) then\n    raise exception 'not_authorized' using errcode = '42501';";
-const DISCLOSED = "coalesce(d.id is not null and (public.can_access_document(d.id) or d.owner_id = v_uid), false) as disclosed";
+const READER_HEAD = "create or replace function public.list_death_verification_evidence(p_case uuid)\n returns jsonb\n language plpgsql\n stable\n security definer";
+const ROW_RULE = "if not (public.is_estate_owner(v_estate) or public.can_access_document(p_document)) then";
+const TITLE_RULE = "if coalesce(v_tier, 'hidden') = 'full_detail' then";
+const DOC_LEG = "     and g.document_id = p_document\n";
+const CAT_LEG = "       and g.category = 'estate_documents'\n";
+const OWN = "  if v_owner = v_uid then\n    return 'title';\n  end if;\n";
+const SHOWN = "cross join lateral (select public.vault_document_disclosure(e.document_id) as shown) s";
+const DOC_KEY = "'doc_id', case when s.shown in ('row', 'title') then e.document_id else null end";
+const TITLE_KEY = "'title', case when s.shown = 'title' then d.title else null end";
 
 // ── --mutants: each deliberately broken copy of 0074 must make this same verification FAIL (exit 1) ──
 if (process.argv.includes('--mutants')) {
@@ -60,15 +74,27 @@ if (process.argv.includes('--mutants')) {
     ['a refusal for a real case carries a different SQLSTATE detail', (s) => s.replace(GATE, "if v_estate is null then\n    raise exception 'not_authorized' using errcode = '42501';\n  end if;\n  if not public.is_estate_executor(v_estate, v_uid) then\n    raise exception 'not_authorized' using errcode = '42501', detail = 'not a designee';")],
     ['only an OPEN case can be read (as attach requires)', (s) => s.replace("  select coalesce(jsonb_agg(", "  if v_status <> 'open' then raise exception 'case_not_open' using errcode = 'P0001'; end if;\n\n  select coalesce(jsonb_agg(")],
     ['no session is answered not_authorized instead of auth_required', (s) => s.replace("  if v_uid is null then\n    raise exception 'auth_required' using errcode = '42501';\n  end if;\n", "")],
-    // ── the disclosure filter ──
-    ['every attachment is treated as disclosed', (s) => s.replace(DISCLOSED, 'true as disclosed')],
-    ['the canonical document rule is not consulted', (s) => s.replace(DISCLOSED, 'coalesce(d.id is not null and (d.owner_id = v_uid), false) as disclosed')],
-    ["the caller's own upload is not disclosed to them", (s) => s.replace(DISCLOSED, 'coalesce(d.id is not null and (public.can_access_document(d.id)), false) as disclosed')],
-    ['whoever attached an item is shown its document', (s) => s.replace(DISCLOSED, 'coalesce(d.id is not null and (public.can_access_document(d.id) or d.owner_id = v_uid or e.submitted_by = v_uid), false) as disclosed')],
-    ['a document uploaded by ANY fiduciary of the estate is disclosed', (s) => s.replace(DISCLOSED, 'coalesce(d.id is not null and (public.can_access_document(d.id) or public.is_estate_executor(v_estate, d.owner_id)), false) as disclosed')],
-    ['the document id is given whether or not the document is disclosed', (s) => s.replace("'doc_id', case when s.disclosed then e.document_id else null end", "'doc_id', e.document_id")],
-    ['the title is given whether or not the document is disclosed', (s) => s.replace("'title', case when s.disclosed then d.title else null end", "'title', d.title")],
-    ['an undisclosed attachment is left out of the list', (s) => s.replace("       where e.case_id = p_case\n", "       where e.case_id = p_case and s.disclosed\n")],
+    // ── the document rule ──
+    ['the title is returned whenever can_access_document is true (the original defect)', (s) => s.replace(TITLE_RULE, 'if true then')],
+    ['the title is shown at the lower tier (limited_detail counts as full)', (s) => s.replace(TITLE_RULE, "if coalesce(v_tier, 'hidden') in ('full_detail', 'limited_detail') then")],
+    ['the title is shown at any tier that is not hidden', (s) => s.replace(TITLE_RULE, "if coalesce(v_tier, 'hidden') <> 'hidden' then")],
+    ['the category grant is ignored', (s) => s.replace(CAT_LEG, "       and false\n")],
+    ['the document grant is ignored', (s) => s.replace(DOC_LEG, "     and false\n")],
+    ['the category grant wins over the document grant', (s) => s.replace(DOC_LEG, "     and g.category = 'estate_documents'\n").replace(CAT_LEG, "       and g.document_id = p_document\n")],
+    ['the HIGHER of the two grants wins', (s) => s.replace("  if not found then\n    select g.visibility_tier into v_tier", "  if not found or exists (select 1 from public.access_grants c where c.estate_id = v_estate and c.grantee_user_id = v_uid and c.status = 'active' and c.category = 'estate_documents' and c.visibility_tier = 'full_detail') then\n    select g.visibility_tier into v_tier")],
+    ["another person's grant on the document sets the caller's tier", (s) => s.replace("   where g.estate_id = v_estate and g.grantee_user_id = v_uid and g.status = 'active'\n     and g.document_id = p_document", "   where g.estate_id = v_estate and g.status = 'active'\n     and g.document_id = p_document")],
+    ['the document id is withheld at a tier that permits the row', (s) => s.replace(DOC_KEY, "'doc_id', case when s.shown = 'title' then e.document_id else null end")],
+    ['the row rule is skipped (every document of the estate is a row)', (s) => s.replace(ROW_RULE, 'if false then')],
+    ['a row needs only SOME active grant (ceiling and release condition ignored)', (s) => s.replace(ROW_RULE, "if not exists (select 1 from public.access_grants g where g.estate_id = v_estate and g.grantee_user_id = v_uid and g.status = 'active' and g.visibility_tier <> 'hidden') then")],
+    ['every attachment is treated as fully disclosed', (s) => s.replace(SHOWN, "cross join lateral (select 'title'::text as shown) s")],
+    ["the caller's own upload is not shown to them", (s) => s.replace(OWN, '')],
+    ['whoever attached an item is shown its document', (s) => s.replace(SHOWN, "cross join lateral (select case when e.submitted_by = v_uid then 'title' else public.vault_document_disclosure(e.document_id) end as shown) s")],
+    ['a document uploaded by ANY fiduciary of the estate is disclosed', (s) => s.replace(OWN, OWN.replace('if v_owner = v_uid then', 'if v_owner = v_uid or public.is_estate_executor(v_estate, v_owner) then'))],
+    ['the document id is given whether or not the Vault shows a row', (s) => s.replace(DOC_KEY, "'doc_id', e.document_id")],
+    ['the title is given whether or not the Vault shows it', (s) => s.replace(TITLE_KEY, "'title', d.title")],
+    ['a withheld title comes back as a placeholder string', (s) => s.replace(TITLE_KEY, "'title', case when s.shown = 'title' then d.title when s.shown = 'row' then 'Protected Document' else null end")],
+    ['an attachment whose document is not shown is left out of the list', (s) => s.replace("       where e.case_id = p_case\n", "       where e.case_id = p_case and s.shown <> 'none'\n")],
+    ['the internal helper is callable by signed-in clients', (s) => s.replace("revoke execute on function public.vault_document_disclosure(uuid) from public, anon, authenticated, service_role;", "revoke execute on function public.vault_document_disclosure(uuid) from public, anon, service_role;")],
     // ── what is returned ──
     ['submitted_by_me is true for everyone', (s) => s.replace("'submitted_by_me', e.submitted_by = v_uid", "'submitted_by_me', true")],
     ['submitted_by_me is about the case initiator, not the caller', (s) => s.replace("'submitted_by_me', e.submitted_by = v_uid", "'submitted_by_me', e.submitted_by = (select c.initiated_by from public.death_verification_cases c where c.id = p_case)")],
@@ -83,17 +109,21 @@ if (process.argv.includes('--mutants')) {
     ['ties are not ordered by evidence id', (s) => s.replace("order by x.submitted_at, x.id)", "order by x.submitted_at, x.id desc)")],
     ['an empty case answers null instead of an empty list', (s) => s.replace("select coalesce(jsonb_agg(x.item order by x.submitted_at, x.id), '[]'::jsonb) into v_items", "select jsonb_agg(x.item order by x.submitted_at, x.id) into v_items")],
     // ── a pure read, and who may call ──
-    ['a read writes an audit row', (s) => s.replace(" stable\n security definer", " security definer").replace("  return jsonb_build_object('case_state'", "  perform public.write_audit('death_case.evidence_listed', 'death_verification_cases', p_case, v_estate, '{}'::jsonb);\n  return jsonb_build_object('case_state'")],
-    ['the routine is not declared STABLE', (s) => s.replace(" stable\n security definer", " security definer")],
-    ['the routine runs as its caller (not security definer)', (s) => s.replace(" stable\n security definer", " stable")],
+    ['a read writes an audit row', (s) => s.replace(READER_HEAD, READER_HEAD.replace(" stable\n security definer", " security definer")).replace("  return jsonb_build_object('case_state'", "  perform public.write_audit('death_case.evidence_listed', 'death_verification_cases', p_case, v_estate, '{}'::jsonb);\n  return jsonb_build_object('case_state'")],
+    ['the routine is not declared STABLE', (s) => s.replace(READER_HEAD, READER_HEAD.replace(" stable\n security definer", " security definer"))],
+    ['the routine runs as its caller (not security definer)', (s) => s.replace(READER_HEAD, READER_HEAD.replace(" stable\n security definer", " stable"))],
     ['anon is not revoked', (s) => s.replace("from public, anon, service_role;", "from public, service_role;")],
     ['the server connection is not revoked', (s) => s.replace("from public, anon, service_role;", "from public, anon;")],
     ['signed-in people are not granted', (s) => s.replace("grant  execute on function public.list_death_verification_evidence(uuid) to authenticated;", "")],
     ['the migration re-creates attach without its open-case check', (s) => s + "\ndo $m$ begin execute replace(pg_get_functiondef('public.attach_death_verification_evidence(uuid, uuid)'::regprocedure), 'v_status <> ''open''', 'false'); end $m$;\n"],
   ];
+  // --shard k/n runs every n-th mutant starting at k (1-based), so the set can be run as n parallel processes.
+  const shardArg = process.argv.indexOf('--shard');
+  const [shardK, shardN] = shardArg >= 0 ? (process.argv[shardArg + 1] ?? '').split('/').map(Number) : [1, 1];
+  if (!(Number.isInteger(shardK) && Number.isInteger(shardN) && shardN >= 1 && shardK >= 1 && shardK <= shardN)) { console.error('REFUSED — --shard expects k/n with 1 <= k <= n'); process.exit(2); }
   const onlyArg = process.argv.indexOf('--only');
   const only = onlyArg >= 0 ? (process.argv[onlyArg + 1] ?? '') : '';
-  const SELECTED = MUTANTS.filter((m) => m[0].includes(only));
+  const SELECTED = MUTANTS.filter((m, i) => i % shardN === shardK - 1 && m[0].includes(only));
   if (SELECTED.length === 0) { console.error('REFUSED — no mutant selected'); process.exit(2); }
   const dir = mkdtempSync(join(tmpdir(), 'aw-b3-0074-mutants-'));
   let survived = 0, broken = 0;
@@ -108,7 +138,7 @@ if (process.argv.includes('--mutants')) {
       else { survived += 1; say(`  SURVIVED ${name} (exit ${r.status})\n${(r.stderr || '').slice(0, 400)}`); }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  say(`\nmutants: ${SELECTED.length} of ${MUTANTS.length} · killed ${SELECTED.length - survived - broken} · survived ${survived} · not applied ${broken}`);
+  say(`\nmutants: ${SELECTED.length}${shardN > 1 ? ` (shard ${shardK}/${shardN})` : ''} of ${MUTANTS.length} · killed ${SELECTED.length - survived - broken} · survived ${survived} · not applied ${broken}`);
   process.exit(survived + broken === 0 ? 0 : 1);
 }
 
@@ -206,20 +236,20 @@ try {
   say(`bootstrap applied: ${phases.length} phases`);
 
   const firstRow = (sql) => { const r = run(undefined, sql); if (!r.ok) throw new Error(`runbook query failed: ${r.err}`); return (r.rows[0] ?? []).join(' | '); };
-  const others = () => q(`select md5(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text, '-') || p.provolatile::text || p.prosecdef::text, ',' order by p.oid::regprocedure::text)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname <> 'list_death_verification_evidence'`);
+  const others = () => q(`select md5(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text, '-') || p.provolatile::text || p.prosecdef::text, ',' order by p.oid::regprocedure::text)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname not in ('list_death_verification_evidence', 'vault_document_disclosure')`);
   const relations = () => q(`select md5(coalesce(string_agg(c.oid::regclass::text || c.relkind::text || coalesce(c.relacl::text, '-') || c.relrowsecurity::text, ',' order by c.oid::regclass::text), '')) || ':' || (select count(*) from pg_policies) || ':' || (select count(*) from pg_trigger where not tgisinternal) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('public', 'storage')`);
 
   // ══ P · applying 0074 ══
-  say('\n── P · 0074 applies, and adds one routine and nothing else ──');
+  say('\n── P · 0074 applies, and adds its two routines and nothing else ──');
   check(firstRow(runbookSql('preflight-0074')) === '0 | 0', `the runbook preflight, before applying: nothing missing, nothing applied (${firstRow(runbookSql('preflight-0074'))})`);
   check(/does not exist/.test(run(EXEC, listSql(NO_CASE)).err), 'before 0074 the routine does not exist');
   const othersBefore = others(), relationsBefore = relations();
   const sql0074 = readFileSync(M0074, 'utf8');
   must(exec(['-1'], sql0074), '0074 as one transaction');
   must(exec(['-1'], sql0074), '0074 applied a second time');
-  const POST_EXPECTED = '1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0';
+  const POST_EXPECTED = '2 | 1 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 1 | 0';
   check(firstRow(runbookSql('postcheck-0074')) === POST_EXPECTED, `the runbook postcheck answers as documented: ${firstRow(runbookSql('postcheck-0074'))}`);
-  check(firstRow(runbookSql('preflight-0074')) === '0 | 1', 'the preflight now reports 0074 as applied');
+  check(firstRow(runbookSql('preflight-0074')) === '0 | 2', 'the preflight now reports 0074 as applied (two routines)');
   check(others() === othersBefore, 'every other routine in public — body, privileges, volatility, security — is exactly as it was (attach and the workspace included)');
   check(relations() === relationsBefore, 'no table, privilege, RLS setting, policy or trigger changed');
 
@@ -315,6 +345,7 @@ try {
   const anon = fullError(null, listSql(CASE), 'anon'), svc = fullError(null, listSql(CASE), 'service_role'), svcAs = fullError(EXEC, listSql(CASE), 'service_role');
   check(/42501: permission denied for function list_death_verification_evidence/.test(anon), 'anon cannot execute it');
   check(/42501: permission denied for function list_death_verification_evidence/.test(svc) && /42501: permission denied for function list_death_verification_evidence/.test(svcAs), 'the server connection cannot execute it, with or without a person named');
+  check(['authenticated', 'anon', 'service_role'].every((role) => /42501: permission denied for function vault_document_disclosure/.test(fullError(role === 'anon' ? null : EXEC, `select public.vault_document_disclosure('${DOC_MINE}')`, role))), 'the internal document helper cannot be called by a signed-in person, by anon or by the server connection');
   check(/permission denied/.test(run(EXEC, `select count(*) from public.death_verification_evidence`).err) && /permission denied/.test(run(EXEC, `select count(*) from public.death_verification_cases`).err), 'a designee still cannot read either table directly — the routine is the only way in');
 
   // ══ G · a pure read ══
@@ -340,6 +371,114 @@ try {
   }
   check(FORBIDDEN.test('review_status"') && FORBIDDEN.test('submitted_by"') && FORBIDDEN.test('document_count"') && !FORBIDDEN.test('evidence_id" doc_id" title" submitted_at" case_state" evidence"'), 'the forbidden-key matcher sees the keys it is there for, and none of the permitted ones');
 
+  // ══ V · the document rule is the Vault's ══
+  say('\n── V · document id and title follow what the Vault shows the same caller ──');
+  const V = await import(join(ROOT, 'lib/vault/documentDisclosure.ts'));   // the code api/vault/documents.ts calls
+  const OWNER3 = U(31), EXEC3 = U(32), OTHER3 = U(33), ESTATE3 = '0e740000-0000-4000-8000-000000000003';
+  const DOC_R = D(31), DOC_X = D(32), DOC_SEALED = D(33), DOC_OWN3 = D(34);
+  const T_R = 'Regression title QVZK-7731', T_X = 'Matrix title WJHP-4402', T_SEALED = 'Sealed title BNLD-9915', T_OWN3 = 'Own upload title RTGS-2208';
+  const G_R = '0b740000-0000-4000-8000-000000000031';
+  const doc3 = (id, owner, title, sensitivity = 'high') => `insert into public.documents (id, estate_id, owner_id, doc_type, doc_subtype, title, storage_path, mime_type, size_bytes, is_encrypted, sensitivity) values ('${id}', '${ESTATE3}', '${owner}', 'legal', 'death_certificate', ${lit(title)}, 'estates/${ESTATE3}/vault/${id}.pdf', 'application/pdf', 1024, false, '${sensitivity}');`;
+  const grant3 = (who, { doc = null, tier, rc = 'immediately', id = null }) => `insert into public.access_grants (${id ? 'id, ' : ''}estate_id, grantee_user_id, grantee_role, document_id, category, visibility_tier, release_condition, status, granted_by_user_id) values (${id ? `'${id}', ` : ''}'${ESTATE3}', '${who}', 'beneficiary', ${doc ? `'${doc}'` : 'null'}, ${doc ? 'null' : `'estate_documents'`}, '${tier}', '${rc}', 'active', '${OWNER3}');`;
+  must(psql(`insert into auth.users (id, email, email_confirmed_at) values ('${OWNER3}', 'owner3@example.test', now()), ('${EXEC3}', 'executor3@example.test', now()), ('${OTHER3}', 'other3@example.test', now());
+    insert into public.estates (id, owner_id, name) values ('${ESTATE3}', '${OWNER3}', 'Cedar Row Estate');
+    insert into public.estate_designations (estate_id, user_id, designation_type, status, granted_by) values ('${ESTATE3}', '${EXEC3}', 'executor', 'active', '${OWNER3}');
+    ${doc3(DOC_R, OWNER3, T_R)} ${doc3(DOC_X, OWNER3, T_X)} ${doc3(DOC_SEALED, OWNER3, T_SEALED, 'sealed')} ${doc3(DOC_OWN3, EXEC3, T_OWN3)}
+    ${grant3(EXEC3, { doc: DOC_R, tier: 'full_detail', id: G_R })}`), 'third estate');
+  const CASE3 = real(EXEC3, `select public.initiate_death_verification_case('${ESTATE3}')`, 'open the third estate\'s case');
+  const E_R = real(EXEC3, `select public.attach_death_verification_evidence('${CASE3}', '${DOC_R}')`, 'attach the regression document');
+  const E_X = real(EXEC3, `select public.attach_death_verification_evidence('${CASE3}', '${DOC_X}')`, 'attach the matrix document');
+  const E_SEALED = real(EXEC3, `select public.attach_death_verification_evidence('${CASE3}', '${DOC_SEALED}')`, 'attach the sealed document');
+  const E_OWN3 = real(EXEC3, `select public.attach_death_verification_evidence('${CASE3}', '${DOC_OWN3}')`, 'attach the executor\'s own upload');
+
+  /**
+   * THE VAULT'S OWN ANSWER for one caller and one document: the list's two reads, run as that person
+   * under RLS (the same columns and filters as api/vault/documents.ts), then the Vault's own tier rule.
+   * `pre` runs first as postgres, in the same call, so a grant change and the reads cannot interleave.
+   * Returns the reader's answer for `caseId` taken in the SAME call, beside it.
+   */
+  const both = (uid, estate, caseId, pre = '') => {
+    const r = exec(['-tA', '-F', '\t'], `${pre}\nselect set_config('app.uid', '${uid}', false);\nset role authenticated;
+\\echo <<DOCS>>
+select id, owner_id, title from public.documents where estate_id = '${estate}' order by created_at desc;
+\\echo <<GRANTS>>
+select coalesce(document_id::text, ''), coalesce(category, ''), visibility_tier from public.access_grants where estate_id = '${estate}' and grantee_user_id = '${uid}' and status = 'active';
+\\echo <<READER>>
+${listSql(caseId)};`);
+    if (r.status !== 0) return { error: errOf(r) };
+    const part = (from, to) => r.stdout.slice(r.stdout.indexOf(from) + from.length, to ? r.stdout.indexOf(to) : undefined).split('\n').filter((l) => l.length > 0).map((l) => l.split('\t'));
+    const rows = part('<<DOCS>>', '<<GRANTS>>').map(([id, owner_id, title]) => ({ id, owner_id, title }));
+    const grants = part('<<GRANTS>>', '<<READER>>').map(([document_id, category, visibility_tier]) => ({ document_id: document_id || null, category: category || null, visibility_tier }));
+    const tierOf = V.effectiveTierResolver(grants, uid);
+    const raw = part('<<READER>>')[0]?.[0] ?? ''; let reader; try { reader = JSON.parse(raw); } catch { return { error: `unparseable reader answer: ${raw}` }; }
+    const vault = (doc) => { const row = rows.find((x) => x.id === doc); return row ? { doc_id: doc, title: V.showsRealTitle(tierOf(row)) ? row.title : null } : { doc_id: null, title: null }; };
+    const item = (e) => { const i = (reader.evidence ?? []).find((x) => x.evidence_id === e); return i ? { doc_id: i.doc_id, title: i.title } : { missing: true }; };
+    return { rows, grants, raw, reader, vault, item };
+  };
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  const receipt = (b, e) => { const i = (b.reader?.evidence ?? []).find((x) => x.evidence_id === e); return i ? `${i.evidence_id}|${i.submitted_at}|${i.submitted_by_me}` : 'missing'; };
+  const show = (b, e) => JSON.stringify((b.reader?.evidence ?? []).find((x) => x.evidence_id === e) ?? null);
+
+  // Positive controls for the instrument itself.
+  const asOwner3 = both(OWNER3, ESTATE3, CASE3);   // the owner is refused by the reader, so only the Vault half is used
+  const ownerRows = run(OWNER3, `select count(*) from public.documents where estate_id = '${ESTATE3}'`), execGrants = run(EXEC3, `select count(*) from public.access_grants where estate_id = '${ESTATE3}' and grantee_user_id = '${EXEC3}' and status = 'active'`);
+  check(ownerRows.ok && ownerRows.rows[0][0] === '4' && execGrants.ok && execGrants.rows[0][0] === '1' && asOwner3.error === 'not_authorized', `the Vault's two reads work under RLS here: the owner is served all 4 documents of the estate, the executor reads their own 1 grant (and the owner is still refused by the reader)`);
+
+  // 1 · full detail → title shown.
+  const s1 = both(EXEC3, ESTATE3, CASE3);
+  say(`     measured 1 (full detail):        ${show(s1, E_R)}`);
+  check(!s1.error && same(s1.item(E_R), { doc_id: DOC_R, title: T_R }) && same(s1.vault(DOC_R), { doc_id: DOC_R, title: T_R }), '1 · the caller holds full detail on the document: id and real title, as the Vault shows');
+  check(!s1.error && s1.raw.includes(T_R), '1 · positive control: the title string IS found in the serialized response (the search used below can see it)');
+  // 2 · the owner lowers the tier, through the real routine; the NEXT read.
+  real(OWNER3, `select visibility_tier from public.update_document_grant('${G_R}', 'limited_detail')`, 'owner lowers the grant to limited detail');
+  const s2 = both(EXEC3, ESTATE3, CASE3);
+  say(`     measured 2 (limited detail):     ${show(s2, E_R)}`);
+  check(!s2.error && s2.grants.some((g) => g.document_id === DOC_R && g.visibility_tier === 'limited_detail') && same(s2.vault(DOC_R), { doc_id: DOC_R, title: null }), '2 · the owner lowered access to limited detail: the Vault still lists the row, under a masked name');
+  check(!s2.error && !s2.raw.includes(T_R) && !/QVZK|Protected Document/.test(s2.raw), '2 · on the next read the real title appears NOWHERE in the whole serialized response — and no placeholder string stands in for it');
+  check(!s2.error && same(s2.item(E_R), { doc_id: DOC_R, title: null }), '2 · the document id is still given, the title is null');
+  check(!s2.error && receipt(s2, E_R) === receipt(s1, E_R) && receipt(s1, E_R).endsWith('|true') && s2.reader.evidence.length === 4, '2 · the receipt is intact: same evidence id, same time, still marked as the caller\'s, still four items');
+  // 3 · access lost entirely, through the real routine.
+  real(OWNER3, `select public.revoke_document_grant('${G_R}') is not null`, 'owner revokes the grant');
+  const s3 = both(EXEC3, ESTATE3, CASE3);
+  say(`     measured 3 (no access):          ${show(s3, E_R)}`);
+  check(!s3.error && s3.grants.length === 0 && same(s3.vault(DOC_R), { doc_id: null, title: null }) && same(s3.item(E_R), { doc_id: null, title: null }), '3 · document access lost entirely: the Vault shows no row, and the item has a null id and a null title');
+  check(!s3.error && !s3.raw.includes(T_R) && !s3.raw.includes(DOC_R) && receipt(s3, E_R) === receipt(s1, E_R) && s3.reader.evidence.length === 4, '3 · neither the title nor the document id is anywhere in the response; the receipt is intact');
+  // 5 · the caller's own upload (no grant of any kind at this point).
+  say(`     measured 5 (own upload):         ${show(s3, E_OWN3)}`);
+  check(!s3.error && same(s3.item(E_OWN3), { doc_id: DOC_OWN3, title: T_OWN3 }), '5 · the caller\'s own upload still comes back with its id and title, with no grant at all');
+
+  // 4 · document grant × category grant, every pairing, against the Vault itself.
+  const TIERS = [null, 'hidden', 'range_only', 'category_summary', 'limited_detail', 'full_detail'];
+  // Somebody ELSE holds full detail on the matrix document throughout: their grant must never be the caller's.
+  must(psql(grant3(OTHER3, { doc: DOC_X, tier: 'full_detail' })), 'another person\'s grant');
+  const cells = [], differ = [], states = { full: 0, row: 0, none: 0 };
+  for (const dTier of TIERS) for (const cTier of TIERS) {
+    const b = both(EXEC3, ESTATE3, CASE3, `delete from public.access_grants where estate_id = '${ESTATE3}' and grantee_user_id = '${EXEC3}';\n${dTier ? grant3(EXEC3, { doc: DOC_X, tier: dTier }) : ''}\n${cTier ? grant3(EXEC3, { tier: cTier }) : ''}`);
+    const cell = { dTier, cTier, error: b.error, reader: b.error ? null : b.item(E_X), vault: b.error ? null : b.vault(DOC_X), grants: b.error ? -1 : b.grants.length, raw: b.raw ?? '' };
+    cells.push(cell);
+    if (cell.error || !same(cell.reader, cell.vault) || cell.grants !== (dTier ? 1 : 0) + (cTier ? 1 : 0)) differ.push(`${dTier ?? '-'}/${cTier ?? '-'}: reader ${JSON.stringify(cell.reader)} vault ${JSON.stringify(cell.vault)} ${cell.error ?? ''}`);
+    else states[cell.reader.title ? 'full' : cell.reader.doc_id ? 'row' : 'none'] += 1;
+    if (!cell.error && !cell.reader.title && cell.raw.includes(T_X)) differ.push(`${dTier ?? '-'}/${cTier ?? '-'}: the title is in the response text although the item's title is null`);
+  }
+  const cell = (d, c) => cells.find((x) => x.dTier === d && x.cTier === c) ?? {};
+  check(cells.length === 36 && differ.length === 0, `4 · all 36 pairings of a document grant tier with a category grant tier: the reader's {doc_id, title} equals the Vault's own answer for the same caller and document${differ.length ? ` — DIFFERENCES: ${differ.slice(0, 4).join(' ; ')}` : ''}`);
+  check(states.full > 0 && states.row > 0 && states.none > 0 && states.full + states.row + states.none === 36, `4 · and the pairings exercise all three states (title ${states.full}, row without title ${states.row}, nothing ${states.none}) — the comparison is not vacuous`);
+  say(`     measured 4a (category full, document limited): reader ${JSON.stringify(cell('limited_detail', 'full_detail').reader)} · vault ${JSON.stringify(cell('limited_detail', 'full_detail').vault)}`);
+  say(`     measured 4b (category limited, document full): reader ${JSON.stringify(cell('full_detail', 'limited_detail').reader)} · vault ${JSON.stringify(cell('full_detail', 'limited_detail').vault)}`);
+  check(same(cell('limited_detail', 'full_detail').reader, { doc_id: DOC_X, title: null }) && same(cell('limited_detail', 'full_detail').vault, { doc_id: DOC_X, title: null }), '4a · a HIGHER category grant with a LOWER document grant: the document grant decides — row, no title — in the reader and in the Vault alike');
+  check(same(cell('full_detail', 'limited_detail').reader, { doc_id: DOC_X, title: T_X }) && same(cell('full_detail', 'limited_detail').vault, { doc_id: DOC_X, title: T_X }), '4b · a LOWER category grant with a HIGHER document grant: the document grant decides — real title — in the reader and in the Vault alike');
+  check(same(cell(null, 'full_detail').reader, { doc_id: DOC_X, title: T_X }) && same(cell(null, 'limited_detail').reader, { doc_id: DOC_X, title: null }) && same(cell('hidden', 'full_detail').reader, { doc_id: null, title: null }) && same(cell(null, null).reader, { doc_id: null, title: null }),
+    '4 · category grant alone: full shows the title, limited shows the row only; a hidden document grant under a full category grant shows nothing; no grant shows nothing');
+  // The row rule's other legs: sensitivity ceiling, and a release condition that is not met.
+  const sealed = both(EXEC3, ESTATE3, CASE3, `delete from public.access_grants where estate_id = '${ESTATE3}' and grantee_user_id = '${EXEC3}';\n${grant3(EXEC3, { tier: 'full_detail' })}`);
+  check(!sealed.error && same(sealed.vault(DOC_SEALED), { doc_id: null, title: null }) && same(sealed.item(E_SEALED), sealed.vault(DOC_SEALED)) && !sealed.raw.includes(T_SEALED) && same(sealed.item(E_X), { doc_id: DOC_X, title: T_X }),
+    'a SEALED document under a full-detail category grant: the Vault shows no row, and neither does the reader (while the ordinary document beside it is shown in full)');
+  const never = both(EXEC3, ESTATE3, CASE3, `delete from public.access_grants where estate_id = '${ESTATE3}' and grantee_user_id = '${EXEC3}';\n${grant3(EXEC3, { doc: DOC_X, tier: 'full_detail', rc: 'never' })}\n${grant3(EXEC3, { tier: 'full_detail' })}`);
+  check(!never.error && never.grants.length === 2 && same(never.vault(DOC_X), { doc_id: null, title: null }) && same(never.item(E_X), never.vault(DOC_X)) && !never.raw.includes(T_X),
+    'a full-detail document grant whose release condition is not met, under a full-detail category grant: the Vault shows no row, and neither does the reader');
+  const ownGranted = both(EXEC3, ESTATE3, CASE3, `delete from public.access_grants where estate_id = '${ESTATE3}' and grantee_user_id = '${EXEC3}';\n${grant3(EXEC3, { doc: DOC_OWN3, tier: 'limited_detail' })}`);
+  check(!ownGranted.error && same(ownGranted.vault(DOC_OWN3), { doc_id: DOC_OWN3, title: T_OWN3 }) && same(ownGranted.item(E_OWN3), ownGranted.vault(DOC_OWN3)), '5 · the caller\'s own upload under a LOWER grant: the Vault shows its real title (an own upload is full detail), and so does the reader');
+
   // ══ I · decided cases ══
   say('\n── I · it answers for a case in any status ──');
   const old = list(EXEC, CASE_OLD);
@@ -361,7 +500,7 @@ try {
   // ══ the runbook's own SQL ══
   say('\n── the runbook: rollback, and applying again ──');
   must(psql(runbookSql('rollback-0074')), 'runbook rollback');
-  check(firstRow(runbookSql('preflight-0074')) === '0 | 0' && others() === othersBefore && relations() === relationsBefore, 'rollback removes the one routine and leaves every other routine, table, policy and trigger exactly as it was before 0074');
+  check(firstRow(runbookSql('preflight-0074')) === '0 | 0' && others() === othersBefore && relations() === relationsBefore, 'rollback removes both routines and leaves every other routine, table, policy and trigger exactly as it was before 0074');
   check(asUser(EXEC2, `select public.get_executor_workspace('${ESTATE2}') is not null`) === 't', '…after which the executor workspace still answers');
   // Applied where NOTHING hands new functions to signed-in callers by default: the migration's own grant must do it.
   must(psql(`alter default privileges in schema public revoke execute on functions from authenticated; alter default privileges revoke execute on functions from public;`), 'default privileges withdrawn');

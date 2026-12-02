@@ -321,11 +321,14 @@ describe("4 · a fiduciary designation confers capacity, never disclosure", () =
      * ★ WIDENED FOR MIGRATION 0074, AS THE SAME KIND OF READ. `death_evidence_read.sql` lets a
      * fiduciary read back what is attached to THEIR case: the case status, and per attachment an id,
      * a time and whether the caller attached it. Capacity decides who may ask; it discloses no
-     * document. A document id and title appear only when the canonical document rule
-     * (`can_access_document`) or the caller's own upload already discloses that document — capacity
-     * is never the reason. Proven by execution in scripts/verifyDeathEvidenceRead.mjs (a
-     * co-fiduciary's undisclosed attachment comes back with both null) and by its mutants ("every
-     * attachment is treated as disclosed", "a document uploaded by ANY fiduciary is disclosed").
+     * document. A document id appears only when the Vault already shows the caller a row for that
+     * document, and a title only when the Vault shows them its real title (or it is their own
+     * upload) — one internal helper, `vault_document_disclosure`, states the Vault's rule, and
+     * capacity is never the reason. Proven by execution in scripts/verifyDeathEvidenceRead.mjs,
+     * which holds the helper to the Vault's own code for every pairing of document and category
+     * grant tier, and by its mutants ("every attachment is treated as fully disclosed", "a document
+     * uploaded by ANY fiduciary of the estate is disclosed", "the title is returned whenever
+     * can_access_document is true").
      */
     expect(executorGated.map((e) => e.file).sort()).toEqual(
       [
