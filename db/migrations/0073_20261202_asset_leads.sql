@@ -428,6 +428,7 @@ create or replace function public.asset_lead_for_action(
   out o_lead     public.asset_leads,
   out o_relation text
 )
+ returns record
  language plpgsql
  security definer
  set search_path to 'public'
@@ -736,5 +737,3 @@ end;
 $function$;
 revoke execute on function public.start_asset_recovery(uuid) from public, anon, service_role;
 grant  execute on function public.start_asset_recovery(uuid) to authenticated;
-
-notify pgrst, 'reload schema';

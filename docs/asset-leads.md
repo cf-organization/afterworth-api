@@ -164,7 +164,9 @@ select
   (select count(*) from public.estate_designations where status = 'active') as active_designations;   -- informational
 ```
 
-2. **Apply** the migration file as one statement batch.
+2. **Apply** the migration file as one statement batch. The migration does not itself ask the API
+   layer to reload its schema; if the new routines are not callable a minute after applying, run
+   `notify pgrst, 'reload schema';` once.
 
 3. **Postcheck** (read-only). Expected, in order:
    `routines 16 | tables 3 | tables_with_rls 3 | table_policies 0 | client_table_privileges 0 | caller_authenticated 10 | caller_anon 0 | caller_service_role 0 | internal 6 | internal_reachable 0`
