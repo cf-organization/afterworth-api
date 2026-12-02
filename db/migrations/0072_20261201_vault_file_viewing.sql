@@ -13,6 +13,20 @@
 --     · turning it off changes only file viewing;
 --     · every open is authorized at request time, and recorded.
 --
+-- ★ WHAT THE OWNER'S CONFIRMATION IS BOUND TO (review correction, 2026-12-01). Six things: the estate,
+--   the document, the person, the grant, the file version, and the SHA-256 the server computed over
+--   the stored bytes. Ownership and all five identities are asked again AFTER the estate lock is held
+--   (`file_view_check_binding`); a grant re-bound while the confirmation was open is refused, never
+--   quietly approved for somebody else.
+-- ★ WHAT A RELEASE REQUIRES. `release_document_file_open` is the last look before a verified buffer is
+--   sent: the SAME live approval the attempt was authorized under, the same file version, and a digest
+--   equal to the approval's. A newer approval (Turn off, then Allow again) does not release an older
+--   pending open. Bytes that differ from the approved digest END that approval and are audited.
+-- ★ FOUR AUDIT EVENTS, NEVER ONE. `document.file_view_approval_read` (the server read the file to
+--   establish a digest for an approval), `document.file_open_attempted` (the checks passed; a read is
+--   about to happen), `document.file_open_released` (a verified response was let go), and
+--   `document.file_open_content_mismatch`. An attempt without a release is an open that sent nothing.
+--
 -- ★ WHY TABLE TRIGGERS AND NOT ONLY ROUTINES. Eligibility is a function of three tables — a grant row,
 --   a document row and the estate lifecycle row. The estate owner may UPDATE `access_grants` directly
 --   (RLS + table privilege), so a rule written only inside the grant routines would be bypassed by an
@@ -33,7 +47,7 @@
 -- ★ MUTATION SURFACE. One column (documents.file_version, default 1 — existing rows become version 1).
 --   One table (document_file_view_approvals; no client access). Five triggers: one BEFORE and one AFTER
 --   on documents, one AFTER on access_grants (document-scoped rows only), one AFTER on estate_lifecycle,
---   one guard on the new table. Fifteen routines. No existing routine, policy, grant or row is changed;
+--   one guard on the new table. Seventeen routines. No existing routine, policy, grant or row is changed;
 --   `replace_vault_document` is NOT re-created — the version is bumped by the table.
 --
 -- ★ THE STORAGE READ POLICY IS UNCHANGED. A grantee stays refused at storage. The API endpoint that
@@ -118,7 +132,8 @@ create table if not exists public.document_file_view_approvals (
   constraint document_file_view_approvals_ended_pair check ((ended_at is null) = (ended_reason is null)),
   constraint document_file_view_approvals_reason check (
     ended_reason is null
-    or ended_reason in ('owner_turned_off', 'eligibility_lost', 'file_replaced', 'binding_changed'))
+    or ended_reason in ('owner_turned_off', 'eligibility_lost', 'file_replaced', 'binding_changed',
+                        'content_mismatch'))
 );
 create unique index if not exists document_file_view_approvals_one_live
   on public.document_file_view_approvals (document_id, grantee_user_id) where ended_at is null;
@@ -132,7 +147,7 @@ comment on table public.document_file_view_approvals is
   'The owner''s "Allow <person> to view this file" choices (migration 0072). One live row per person '
   'and document, naming the grant it was given against, the file version and the SHA-256 of the bytes '
   'approved. Ended — never deleted, never reinstated — when the owner turns it off, the file is '
-  'replaced, the grant is re-bound, or eligibility is lost. Written only by the 0072 routines and '
+  'replaced, the grant is re-bound, eligibility is lost, or the stored bytes are found to differ. Written only by the 0072 routines and '
   'triggers. No client access.';
 
 -- An ended approval is final, and a live one can only be ended.
@@ -315,14 +330,123 @@ create trigger estate_lifecycle_file_view_rule
   after insert or update or delete on public.estate_lifecycle
   for each row execute function public.estate_lifecycle_file_view_rule();
 
--- ── allow_document_file_view(grant, file_version, content_sha256) → text ────────────────  [OWNER]
--- `p_file_version` is the version the owner's confirmation was shown for; `p_content_sha256` is the
--- SHA-256 the API computed over that version's bytes. A wrong digest can only make every later open
--- refuse — it can never widen access.
+-- ── file_view_check_binding(estate, document, person, grant, file_version) ──────────────  [INTERNAL]
+-- THE one definition of "the owner's confirmation still describes what is there". The confirmation was
+-- shown for ONE estate, ONE document, ONE person, ONE grant and ONE file version; every one of the
+-- five is compared with the CURRENT rows, and the caller's ownership is asked again. Called twice:
+-- before the approval read (so no stored byte is read for a confirmation that no longer holds), and
+-- by Allow AFTER the estate lock is held (so nothing can change between this look and the insert).
+-- Returns the grant row, or raises.
+create or replace function public.file_view_check_binding(
+  p_estate_id       uuid,
+  p_document_id     uuid,
+  p_grantee_user_id uuid,
+  p_grant_id        uuid,
+  p_file_version    integer
+)
+ returns public.access_grants
+ language plpgsql
+ volatile
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  g         public.access_grants%rowtype;
+  v_version integer;
+  v_path    text;
+begin
+  if p_estate_id is null or p_document_id is null or p_grantee_user_id is null or p_grant_id is null
+     or p_file_version is null then
+    raise exception 'invalid_request' using errcode = 'P0001';
+  end if;
+  select * into g from public.access_grants where id = p_grant_id;
+  -- One answer for "no such grant" and "not yours", so the call is not an existence oracle.
+  if not found or not public.is_estate_owner(g.estate_id) then
+    raise exception 'not_estate_owner' using errcode = '42501';
+  end if;
+  -- The grant must still be THAT person's, on THAT document, in THAT estate. Nothing transfers.
+  if g.estate_id is distinct from p_estate_id
+     or g.document_id is distinct from p_document_id
+     or g.grantee_user_id is distinct from p_grantee_user_id then
+    raise exception 'file_view_binding_changed' using errcode = 'P0001';
+  end if;
+  -- No approval once the estate's death release has happened: the choice is the owner's, made while it
+  -- is theirs to make. Asked of the CANONICAL predicate ("is the after-death condition satisfied for this
+  -- estate?"), never by comparing the lifecycle state here — release policy stays in one module.
+  if public.release_condition_satisfied(
+          'after_verified_death', null, 'standard', public.estate_lifecycle_state(g.estate_id))
+     or not public.file_view_eligible(p_grant_id) then
+    raise exception 'file_view_not_eligible' using errcode = 'P0001';
+  end if;
+  select d.file_version, d.storage_path into v_version, v_path from public.documents d where d.id = g.document_id;
+  -- Vault files only: this door never approves (or reads) claim evidence.
+  if v_path is null or position('estates/' || g.estate_id::text || '/vault/' in v_path) <> 1 then
+    raise exception 'file_view_not_eligible' using errcode = 'P0001';
+  end if;
+  if v_version is distinct from p_file_version then
+    raise exception 'file_view_file_changed' using errcode = 'P0001';
+  end if;
+  return g;
+end;
+$function$;
+revoke execute on function public.file_view_check_binding(uuid, uuid, uuid, uuid, integer) from public, anon, authenticated, service_role;
+
+-- ── authorize_document_file_approval_read(estate, document, person, grant, file_version) ─  [OWNER]
+-- The API must read the file once to establish the digest an approval will carry. This is the gate for
+-- THAT read, and its own audit event — an approval read is not an open and is not recorded as one.
+-- `already_allowed` = a live approval exists for this person and document: nothing is to be read.
+create or replace function public.authorize_document_file_approval_read(
+  p_estate_id       uuid,
+  p_document_id     uuid,
+  p_grantee_user_id uuid,
+  p_grant_id        uuid,
+  p_file_version    integer
+)
+ returns table (storage_path text, stored_size_bytes bigint, max_upload_bytes bigint, already_allowed boolean)
+ language plpgsql
+ volatile
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  g      public.access_grants%rowtype;
+  v_path text;
+  v_size bigint;
+  v_max  bigint;
+begin
+  if auth.uid() is null then raise exception 'auth_required' using errcode = '42501'; end if;
+  g := public.file_view_check_binding(p_estate_id, p_document_id, p_grantee_user_id, p_grant_id, p_file_version);
+  if exists (select 1 from public.document_file_view_approvals a
+              where a.document_id = g.document_id and a.grantee_user_id = g.grantee_user_id and a.ended_at is null) then
+    return query select null::text, null::bigint, null::bigint, true;
+    return;
+  end if;
+  select d.storage_path into v_path from public.documents d where d.id = g.document_id;
+  -- What storage itself says the object weighs — the bound applied BEFORE any byte is read.
+  select case when o.metadata->>'size' ~ '^[0-9]{1,18}$' then (o.metadata->>'size')::bigint end into v_size
+    from storage.objects o where o.bucket_id = 'documents' and o.name = v_path;
+  select up.max_upload_bytes into v_max from public.upload_policy up where up.id = 1;
+  perform public.write_audit('document.file_view_approval_read', 'documents', g.document_id, g.estate_id,
+    jsonb_build_object('severity', 'medium', 'grant_id', g.id, 'grantee_user_id', g.grantee_user_id,
+                       'file_version', p_file_version, 'via', 'authorize_document_file_approval_read'));
+  return query select v_path, v_size, v_max, false;
+end;
+$function$;
+revoke execute on function public.authorize_document_file_approval_read(uuid, uuid, uuid, uuid, integer) from public, anon, service_role;
+grant  execute on function public.authorize_document_file_approval_read(uuid, uuid, uuid, uuid, integer) to authenticated;
+
+-- ── allow_document_file_view(estate, document, person, grant, file_version, digest) → text  [OWNER]
+-- The owner's confirmation, bound to all six things it was shown for. The five identities are the
+-- ones on the confirmation; `p_content_sha256` is the SHA-256 the API computed over the bytes it read
+-- under `authorize_document_file_approval_read` — established by the server, never typed by a person.
+-- A wrong digest can only make every later open refuse (and end the approval); it never widens access.
 create or replace function public.allow_document_file_view(
-  p_grant_id       uuid,
-  p_file_version   integer,
-  p_content_sha256 text
+  p_estate_id       uuid,
+  p_document_id     uuid,
+  p_grantee_user_id uuid,
+  p_grant_id        uuid,
+  p_file_version    integer,
+  p_content_sha256  text
 )
  returns text
  language plpgsql
@@ -330,39 +454,23 @@ create or replace function public.allow_document_file_view(
  set search_path to 'public'
 as $function$
 declare
-  v_uid     uuid := auth.uid();
-  g         public.access_grants%rowtype;
-  v_version integer;
-  v_id      uuid;
+  v_uid uuid := auth.uid();
+  g     public.access_grants%rowtype;
+  v_id  uuid;
 begin
   if v_uid is null then raise exception 'auth_required' using errcode = '42501'; end if;
-  if p_file_version is null or p_content_sha256 is null or p_content_sha256 !~ '^[0-9a-f]{64}$' then
+  if p_content_sha256 is null or p_content_sha256 !~ '^[0-9a-f]{64}$' then
     raise exception 'invalid_request' using errcode = 'P0001';
   end if;
 
   select * into g from public.access_grants where id = p_grant_id;      -- to learn the estate
-  -- One answer for "no such grant" and "not yours", so the call is not an existence oracle.
   if not found or not public.is_estate_owner(g.estate_id) then
     raise exception 'not_estate_owner' using errcode = '42501';
   end if;
 
   perform public.file_view_take_locks(g.estate_id);
-  select * into g from public.access_grants where id = p_grant_id;      -- re-read AFTER the locks
-
-  -- No approval once the estate's death release has happened: the choice is the owner's, made while it
-  -- is theirs to make. Asked of the CANONICAL predicate ("is the after-death condition satisfied for this
-  -- estate?"), never by comparing the lifecycle state here — release policy stays in one module.
-  if not found
-     or public.release_condition_satisfied(
-          'after_verified_death', null, 'standard', public.estate_lifecycle_state(g.estate_id))
-     or not public.file_view_eligible(p_grant_id) then
-    raise exception 'file_view_not_eligible' using errcode = 'P0001';
-  end if;
-
-  select d.file_version into v_version from public.documents d where d.id = g.document_id;
-  if v_version is distinct from p_file_version then
-    raise exception 'file_view_file_changed' using errcode = 'P0001';
-  end if;
+  -- AFTER the locks: ownership, the five-part binding, eligibility and the version, all asked again.
+  g := public.file_view_check_binding(p_estate_id, p_document_id, p_grantee_user_id, p_grant_id, p_file_version);
 
   select a.id into v_id from public.document_file_view_approvals a
    where a.document_id = g.document_id and a.grantee_user_id = g.grantee_user_id and a.ended_at is null;
@@ -372,18 +480,18 @@ begin
 
   insert into public.document_file_view_approvals
     (estate_id, document_id, grantee_user_id, grant_id, file_version, content_sha256, approved_by_user_id)
-  values (g.estate_id, g.document_id, g.grantee_user_id, g.id, v_version, p_content_sha256, v_uid)
+  values (g.estate_id, g.document_id, g.grantee_user_id, g.id, p_file_version, p_content_sha256, v_uid)
   returning id into v_id;
 
   perform public.write_audit('document.file_view_allowed', 'documents', g.document_id, g.estate_id,
     jsonb_build_object('severity', 'high', 'approval_id', v_id, 'grant_id', g.id,
-                       'grantee_user_id', g.grantee_user_id, 'file_version', v_version,
-                       'via', 'allow_document_file_view'));
+                       'grantee_user_id', g.grantee_user_id, 'file_version', p_file_version,
+                       'content_sha256', p_content_sha256, 'via', 'allow_document_file_view'));
   return 'allowed';
 end;
 $function$;
-revoke execute on function public.allow_document_file_view(uuid, integer, text) from public, anon, service_role;
-grant  execute on function public.allow_document_file_view(uuid, integer, text) to authenticated;
+revoke execute on function public.allow_document_file_view(uuid, uuid, uuid, uuid, integer, text) from public, anon, service_role;
+grant  execute on function public.allow_document_file_view(uuid, uuid, uuid, uuid, integer, text) to authenticated;
 
 -- ── turn_off_document_file_view(grant) → text ───────────────────────────────────────────  [OWNER]
 create or replace function public.turn_off_document_file_view(p_grant_id uuid)
@@ -469,19 +577,23 @@ $function$;
 revoke execute on function public.file_open_resolve(uuid) from public, anon, authenticated, service_role;
 
 -- ── authorize_document_file_open(document) ──────────────────────────────────────────────  [CALLER]
--- Runs the checks, RECORDS the open, and hands the API the one stored object it may read. Every
+-- Runs the checks, RECORDS THE ATTEMPT, and hands the API the one stored object it may read, what
+-- storage says it weighs, and the approval (id and digest) the attempt was authorized under. Every
 -- refusal is the same `file_not_available`, whatever the cause — including "no such document".
+-- ★ An ATTEMPT is not a release: `document.file_open_attempted` says the checks passed and a read is
+--   about to happen. Only `release_document_file_open` records that a response was let go.
 create or replace function public.authorize_document_file_open(p_document_id uuid)
  returns table (opener text, storage_path text, mime_type text, size_bytes bigint, file_version integer,
-                content_sha256 text, max_upload_bytes bigint)
+                content_sha256 text, max_upload_bytes bigint, approval_id uuid, stored_size_bytes bigint)
  language plpgsql
  volatile
  security definer
  set search_path to 'public'
 as $function$
 declare
-  r     record;
-  v_max bigint;
+  r      record;
+  v_max  bigint;
+  v_size bigint;
 begin
   if auth.uid() is null then raise exception 'auth_required' using errcode = '42501'; end if;
   select * into r from public.file_open_resolve(p_document_id);
@@ -489,21 +601,38 @@ begin
     raise exception 'file_not_available' using errcode = 'P0002';
   end if;
   select up.max_upload_bytes into v_max from public.upload_policy up where up.id = 1;
-  perform public.write_audit('document.file_opened', 'documents', p_document_id, r.estate_id,
+  -- What storage itself says the object weighs — the bound applied BEFORE any byte is read.
+  select case when o.metadata->>'size' ~ '^[0-9]{1,18}$' then (o.metadata->>'size')::bigint end into v_size
+    from storage.objects o where o.bucket_id = 'documents' and o.name = r.storage_path;
+  perform public.write_audit('document.file_open_attempted', 'documents', p_document_id, r.estate_id,
     jsonb_build_object('severity', 'medium', 'opener', r.opener, 'file_version', r.file_version,
                        'approval_id', r.approval_id, 'grant_id', r.grant_id,
                        'via', 'authorize_document_file_open'));
   return query select r.opener, r.storage_path, r.mime_type, r.size_bytes, r.file_version,
-                      r.content_sha256, v_max;
+                      r.content_sha256, v_max, r.approval_id, v_size;
 end;
 $function$;
 revoke execute on function public.authorize_document_file_open(uuid) from public, anon, service_role;
 grant  execute on function public.authorize_document_file_open(uuid) to authenticated;
 
--- ── confirm_document_file_open(document, file_version) → boolean ────────────────────────  [CALLER]
--- The second look, immediately before any byte is sent: still permitted, and still THAT version.
--- Records nothing — the open was recorded when it was authorized.
-create or replace function public.confirm_document_file_open(p_document_id uuid, p_file_version integer)
+-- ── release_document_file_open(document, file_version, approval, digest) → boolean ──────  [CALLER]
+-- The LAST look, immediately before the verified buffer is handed to the response. `p_approval_id` is
+-- the approval the attempt was authorized under (null for the owner); `p_content_sha256` is the
+-- SHA-256 the API computed over the buffer it is holding. It answers yes only if, NOW:
+--   · the caller is still permitted and the document is still THAT file version;
+--   · for a grantee, the live approval is THE SAME approval (not a newer one made after a Turn off —
+--     an open is released only under the approval it was authorized under), and
+--   · that approval's digest equals the digest of the buffer.
+-- A yes is recorded as `document.file_open_released`. A no records nothing — except:
+-- ★ CONTENT MISMATCH. Same live approval, same version, different bytes: the stored object is not what
+--   the owner approved. That approval is ENDED (`content_mismatch`, final like every ending) and the
+--   finding is audited. The owner must look at the file and choose again.
+create or replace function public.release_document_file_open(
+  p_document_id    uuid,
+  p_file_version   integer,
+  p_approval_id    uuid,
+  p_content_sha256 text
+)
  returns boolean
  language plpgsql
  volatile
@@ -511,15 +640,43 @@ create or replace function public.confirm_document_file_open(p_document_id uuid,
  set search_path to 'public'
 as $function$
 declare
-  r record;
+  r    record;
+  v_id uuid;
 begin
-  if auth.uid() is null or p_file_version is null then return false; end if;
+  if auth.uid() is null or p_file_version is null
+     or p_content_sha256 is null or p_content_sha256 !~ '^[0-9a-f]{64}$' then
+    return false;
+  end if;
   select * into r from public.file_open_resolve(p_document_id);
-  return found and r.file_version = p_file_version;
+  if not found or r.file_version is distinct from p_file_version then return false; end if;
+  if r.opener = 'grantee' then
+    if p_approval_id is null or r.approval_id is distinct from p_approval_id then return false; end if;
+    if r.content_sha256 is distinct from p_content_sha256 then
+      perform public.file_view_take_locks(r.estate_id);
+      update public.document_file_view_approvals
+         set ended_at = clock_timestamp(), ended_reason = 'content_mismatch'
+       where id = r.approval_id and ended_at is null
+      returning id into v_id;
+      if v_id is not null then
+        perform public.write_audit('document.file_open_content_mismatch', 'documents', p_document_id, r.estate_id,
+          jsonb_build_object('severity', 'high', 'opener', r.opener, 'file_version', r.file_version,
+                             'approval_id', r.approval_id, 'grant_id', r.grant_id,
+                             'via', 'release_document_file_open'));
+      end if;
+      return false;
+    end if;
+  elsif p_approval_id is not null then
+    return false;                                   -- an owner's open is never under an approval
+  end if;
+  perform public.write_audit('document.file_open_released', 'documents', p_document_id, r.estate_id,
+    jsonb_build_object('severity', 'medium', 'opener', r.opener, 'file_version', r.file_version,
+                       'approval_id', r.approval_id, 'grant_id', r.grant_id,
+                       'content_sha256', p_content_sha256, 'via', 'release_document_file_open'));
+  return true;
 end;
 $function$;
-revoke execute on function public.confirm_document_file_open(uuid, integer) from public, anon, service_role;
-grant  execute on function public.confirm_document_file_open(uuid, integer) to authenticated;
+revoke execute on function public.release_document_file_open(uuid, integer, uuid, text) from public, anon, service_role;
+grant  execute on function public.release_document_file_open(uuid, integer, uuid, text) to authenticated;
 
 -- ── document_file_view_hints(estate) ────────────────────────────────────────────────────  [CALLER]
 -- Which documents in this estate the caller could open right now. A DISPLAY HINT: it decides whether
@@ -559,9 +716,11 @@ grant  execute on function public.document_file_view_hints(uuid) to authenticate
 
 -- ── document_file_view_state(document) ──────────────────────────────────────────────────  [OWNER]
 -- For the owner's sharing panel: the document's current file version, and for each active grant on
--- THIS document whether file viewing could be allowed now and whether it is.
+-- THIS document whether file viewing could be allowed now and whether it is — together with the
+-- estate, document and person each row is about, which is what the owner's confirmation is bound to.
 create or replace function public.document_file_view_state(p_document_id uuid)
- returns table (grant_id uuid, eligible boolean, allowed boolean, file_version integer)
+ returns table (grant_id uuid, eligible boolean, allowed boolean, file_version integer,
+                estate_id uuid, document_id uuid, grantee_user_id uuid)
  language plpgsql
  volatile
  security definer
@@ -583,7 +742,7 @@ begin
                    'after_verified_death', null, 'standard', public.estate_lifecycle_state(v_estate)),
            exists (select 1 from public.document_file_view_approvals a
                     where a.grant_id = g.id and a.ended_at is null and a.file_version = v_version),
-           v_version
+           v_version, v_estate, p_document_id, g.grantee_user_id
       from public.access_grants g
      where g.document_id = p_document_id and g.status = 'active';
 end;

@@ -1,25 +1,34 @@
 /**
  * VAULT FILE VIEWING — the API half of migration 0072.
  *
- * The database decides WHO may open a file and records each open (`authorize_document_file_open`).
- * This module does the part the database cannot: it reads the stored object and proves the bytes it
- * is about to send are the bytes the owner approved.
+ * The database decides WHO may open a file and records what happened. This module does the part the
+ * database cannot: it reads the stored object — never more of it than the ceiling allows — and proves
+ * the bytes it is about to send are the bytes the owner approved.
  *
  * ── opening ──────────────────────────────────────────────────────────────────────────────────────
- *   authorize (records the open) → ONE full read → size ceiling → for a grantee, hash THAT buffer and
- *   compare with the digest in the approval → look again (still permitted, still that version) → send
- *   THAT SAME buffer. No link is issued, nothing is cached, and no range is served.
+ *   authorize (records the ATTEMPT) → bounded read → hash THAT buffer → release (the last look: the
+ *   same live approval the attempt was authorized under, the same version, and — for a grantee — a
+ *   digest equal to the approval's; records the RELEASE) → send THAT SAME buffer.
+ *   No link is issued, nothing is cached, and no range is served.
  *
- *   Zero bytes are sent when: the caller is refused, the object cannot be read, the digest is missing
- *   or differs, or the second look says no. Every one of those is the SAME response — `404
- *   file_not_available` — because a different status for "the bytes changed" than for "you were never
- *   allowed" would tell a refused caller something about a file they may not open.
+ *   Zero bytes are sent when: the caller is refused, the object is missing, too large or cannot be
+ *   read, the digest is missing or differs, or the last look says no. Every one of those is the SAME
+ *   response — `404 file_not_available` — because a different status for "the bytes changed" than for
+ *   "you were never allowed" would tell a refused caller something about a file they may not open.
+ *
+ *   ★ A CONTENT MISMATCH IS REPORTED, NOT JUST REFUSED. The computed digest is always handed to the
+ *     release routine, which ends the approval and audits the finding when it differs.
  *
  * ── allowing ─────────────────────────────────────────────────────────────────────────────────────
- *   The owner's confirmation was shown for one file version. The owner gate runs FIRST
- *   (`document_file_view_state`, owner-only), so no stored object is read on behalf of a caller who is
- *   not the estate owner. Then the current object is read once, hashed, and the routine is asked to
- *   record (grant, version, digest); it refuses if the version is no longer the one shown.
+ *   The owner's confirmation names an estate, a document, a person, a grant and a file version. The
+ *   approval-read routine checks ownership and all five BEFORE any stored byte is read, and records
+ *   that read as its own event. The object is then read once (bounded), hashed, and the Allow routine
+ *   is given the same five identities plus the digest; it asks everything again under the estate lock.
+ *
+ * ── bounded reads ────────────────────────────────────────────────────────────────────────────────
+ *   Both reads go through `readBounded`: refused before the first byte when storage's own metadata, or
+ *   the response's declared length, is missing a size or exceeds the ceiling; abandoned mid-stream the
+ *   moment the bytes received exceed the ceiling or the declared size; abandoned on a time limit.
  *
  * Everything here takes its collaborators as arguments, so the response behaviour is testable without
  * a database or a bucket. The route supplies the real ones.
@@ -28,17 +37,29 @@
 export interface RpcError { code?: string; message?: string }
 export interface RpcAnswer { data: unknown; error: RpcError | null }
 
+export interface StoredObjectStream {
+  /** The length the storage response declares, when it declares one. */
+  declaredLength: number | null;
+  body: ReadableStream<Uint8Array>;
+}
+
 export interface FileViewingDeps {
   /** Calls a routine AS THE SIGNED-IN CALLER (their JWT). Never the service role. */
   rpc: (fn: string, args: Record<string, unknown>) => Promise<RpcAnswer>;
-  /** Reads one stored object in full. The only use of elevated access; called only after a gate. */
-  download: (path: string) => Promise<Uint8Array | null>;
+  /**
+   * Opens ONE stored object as a stream. The only use of elevated access; called only after a gate.
+   * Must stop the transfer when `signal` aborts. `null` = no such object / not readable.
+   */
+  openObject: (path: string, signal: AbortSignal) => Promise<StoredObjectStream | null>;
   /** Lower-case hex SHA-256 of exactly these bytes. */
   sha256Hex: (bytes: Uint8Array) => Promise<string>;
   log?: (message: string) => void;
+  /** Time allowed for one stored-object read. Injectable for tests only. */
+  readTimeoutMs?: number;
 }
 
 const FALLBACK_MAX_BYTES = 25 * 1024 * 1024;
+const DEFAULT_READ_TIMEOUT_MS = 20_000;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 /** What a signed-in viewer can be shown inline. Anything else is sent as opaque bytes. */
 const INLINE_TYPES = new Set(["application/pdf", "image/jpeg", "image/png", "image/heic"]);
@@ -54,18 +75,83 @@ const firstRow = (data: unknown): Record<string, unknown> | null =>
     ? (data[0] as Record<string, unknown>)
     : null;
 
-/** Constant-time comparison of two equal-length hex strings. */
-function sameDigest(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
+const ceilingOf = (row: Record<string, unknown>): number => {
+  const n = row.max_upload_bytes == null ? NaN : Number(row.max_upload_bytes);
+  return Number.isFinite(n) && n > 0 ? n : FALLBACK_MAX_BYTES;
+};
+
+export type BoundedRead =
+  | { ok: true; bytes: Uint8Array }
+  | { ok: false; why: "no_stored_size" | "stored_size_over_ceiling" | "not_readable" | "declared_over_ceiling"
+        | "stream_over_ceiling" | "stream_over_stored_size" | "short_read" | "timeout" | "read_error" };
+
+/**
+ * ONE bounded read of one stored object.
+ *   before any byte : storage's own size for the object must be known and within the ceiling, and the
+ *                     response's declared length (when present) must not exceed it either;
+ *   during buffering: the transfer is cancelled the moment the running total exceeds the ceiling or the
+ *                     stored size — a lying header cannot make this hold more than `limit` bytes plus
+ *                     the one chunk that crossed it;
+ *   always          : a time limit, after which the transfer is aborted.
+ * `storedSize` comes from the authorizing routine (storage.objects metadata), never from the client.
+ */
+export async function readBounded(
+  deps: Pick<FileViewingDeps, "openObject" | "readTimeoutMs">, path: string, storedSize: unknown, maxBytes: number,
+): Promise<BoundedRead> {
+  const size = typeof storedSize === "number" ? storedSize : typeof storedSize === "string" && /^[0-9]+$/.test(storedSize) ? Number(storedSize) : NaN;
+  if (!Number.isSafeInteger(size) || size < 0) return { ok: false, why: "no_stored_size" };
+  if (size > maxBytes) return { ok: false, why: "stored_size_over_ceiling" };
+  const limit = size;                       // size <= maxBytes: the tighter of the two bounds
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, deps.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    const opened = await deps.openObject(path, controller.signal);
+    if (opened == null) return { ok: false, why: timedOut ? "timeout" : "not_readable" };
+    if (opened.declaredLength != null && opened.declaredLength > maxBytes) {
+      await opened.body.cancel().catch(() => undefined);
+      return { ok: false, why: "declared_over_ceiling" };
+    }
+    const aborted = new Promise<"aborted">((resolve) => {
+      if (controller.signal.aborted) resolve("aborted");
+      else controller.signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+    });
+    reader = opened.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const step = await Promise.race([reader.read(), aborted]);
+      if (step === "aborted") {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, why: "timeout" };
+      }
+      if (step.done) break;
+      total += step.value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined);
+        controller.abort();
+        return { ok: false, why: total > maxBytes ? "stream_over_ceiling" : "stream_over_stored_size" };
+      }
+      chunks.push(step.value);
+    }
+    if (total !== size) return { ok: false, why: "short_read" };
+    const bytes = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) { bytes.set(c, at); at += c.byteLength; }
+    return { ok: true, bytes };
+  } catch {
+    return { ok: false, why: timedOut ? "timeout" : "read_error" };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function openDocumentFile(deps: FileViewingDeps, documentId: string): Promise<Response> {
   const log = deps.log ?? (() => undefined);
 
-  // 1 · every check, for this caller, now — and the open is recorded.
+  // 1 · every check, for this caller, now — and the ATTEMPT is recorded.
   const auth = await deps.rpc("authorize_document_file_open", { p_document_id: documentId });
   if (auth.error) {
     // P0002 is the routine's one refusal. Anything else is an upstream fault, not a decision.
@@ -83,41 +169,36 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
     return fileNotAvailable();
   }
   const approved = typeof row.content_sha256 === "string" ? row.content_sha256 : "";
-  // A grantee's open is bound to approved bytes. No digest, no bytes — never "serve and hope".
-  if (opener === "grantee" && !DIGEST_RE.test(approved)) return fileNotAvailable();
-  const maxBytes = row.max_upload_bytes != null && Number.isFinite(Number(row.max_upload_bytes))
-    ? Number(row.max_upload_bytes) : FALLBACK_MAX_BYTES;
+  const approvalId = typeof row.approval_id === "string" && row.approval_id.length > 0 ? row.approval_id : null;
+  // A grantee's open is bound to ONE approval and its bytes. Neither, no read — never "serve and hope".
+  if (opener === "grantee" && (!DIGEST_RE.test(approved) || approvalId === null)) return fileNotAvailable();
+  if (opener === "owner" && approvalId !== null) return fileNotAvailable();
 
-  // 2 · ONE full read of the authorized object.
-  let bytes: Uint8Array | null;
-  try {
-    bytes = await deps.download(path);
-  } catch {
-    bytes = null;
-  }
-  if (bytes == null) {
-    log("open_file: stored object could not be read");
+  // 2 · ONE bounded read of the authorized object.
+  const read = await readBounded(deps, path, row.stored_size_bytes, ceilingOf(row));
+  if (!read.ok) {
+    log(`open_file: stored object not served (${read.why})`);
     return fileNotAvailable();
   }
-  if (bytes.byteLength > maxBytes) {
-    log("open_file: stored object exceeds the upload ceiling");
-    return fileNotAvailable();
-  }
+  const bytes = read.bytes;
 
-  // 3 · a grantee gets the approved bytes or nothing.
-  if (opener === "grantee") {
-    const actual = await deps.sha256Hex(bytes);
-    if (!sameDigest(actual, approved)) {
-      log("open_file: stored bytes differ from the approved digest");
-      return fileNotAvailable();
-    }
-  }
+  // 3 · the digest of THE buffer that would be sent.
+  const actual = await deps.sha256Hex(bytes);
+  if (!DIGEST_RE.test(actual)) return fileNotAvailable();
+  if (opener === "grantee" && actual !== approved) log("open_file: stored bytes differ from the approved digest");
 
-  // 4 · the second look, immediately before the first byte: still permitted, still THIS version.
-  const again = await deps.rpc("confirm_document_file_open", { p_document_id: documentId, p_file_version: version });
-  if (again.error || again.data !== true) return fileNotAvailable();
+  // 4 · the last look, immediately before the buffer is released: the SAME live approval, the same
+  //     version, the same digest. The routine — not this function — decides, records the release, and
+  //     on a content mismatch ends the approval and audits it. Anything but an explicit yes is a no.
+  const release = await deps.rpc("release_document_file_open", {
+    p_document_id: documentId, p_file_version: version, p_approval_id: approvalId, p_content_sha256: actual,
+  });
+  if (release.error || release.data !== true) return fileNotAvailable();
+  // Belt and braces: the routine said yes to a grantee only if the digests were equal. Never send on
+  // a yes that contradicts what was computed here.
+  if (opener === "grantee" && actual !== approved) return fileNotAvailable();
 
-  // 5 · send the SAME buffer that was read (and, for a grantee, hashed).
+  // 5 · send the SAME buffer that was read and hashed.
   const mime = typeof row.mime_type === "string" && INLINE_TYPES.has(row.mime_type) ? row.mime_type : "application/octet-stream";
   const body = new Blob([bytes as BlobPart]).stream();
   return new Response(body, {
@@ -133,8 +214,8 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
   });
 }
 
-export interface FileViewGrantState { grantId: string; eligible: boolean; allowed: boolean }
-export interface FileViewState { fileVersion: number; grants: FileViewGrantState[] }
+export interface FileViewGrantState { grantId: string; granteeUserId: string; eligible: boolean; allowed: boolean }
+export interface FileViewState { estateId: string | null; documentId: string; fileVersion: number | null; grants: FileViewGrantState[] }
 
 /** Owner-only. A `Response` is a refusal; otherwise the state. */
 export async function readFileViewState(deps: FileViewingDeps, documentId: string): Promise<FileViewState | Response> {
@@ -145,59 +226,66 @@ export async function readFileViewState(deps: FileViewingDeps, documentId: strin
     return json(502, { error: "upstream_error" });
   }
   const rows = Array.isArray(r.data) ? (r.data as Record<string, unknown>[]) : [];
-  let fileVersion = NaN;
+  let fileVersion: number | null = null;
+  let estateId: string | null = null;
   const grants: FileViewGrantState[] = [];
   for (const row of rows) {
-    if (typeof row.grant_id !== "string" || typeof row.file_version !== "number") return json(502, { error: "upstream_unexpected_shape" });
+    if (typeof row.grant_id !== "string" || typeof row.file_version !== "number"
+        || typeof row.estate_id !== "string" || typeof row.grantee_user_id !== "string") {
+      return json(502, { error: "upstream_unexpected_shape" });
+    }
     fileVersion = row.file_version;
-    grants.push({ grantId: row.grant_id, eligible: row.eligible === true, allowed: row.allowed === true });
+    estateId = row.estate_id;
+    grants.push({ grantId: row.grant_id, granteeUserId: row.grantee_user_id, eligible: row.eligible === true, allowed: row.allowed === true });
   }
-  return { fileVersion, grants };
+  return { estateId, documentId, fileVersion, grants };
 }
 
-export interface AllowInput { documentId: string; grantId: string; fileVersion: number }
+/** Exactly what the owner's confirmation was shown for. All five are required; none is inferred. */
+export interface AllowInput { estateId: string; documentId: string; granteeUserId: string; grantId: string; fileVersion: number }
+
+const allowRefusal = (error: RpcError, log: (m: string) => void, where: string): Response => {
+  const message = error.message ?? "";
+  if (error.code === "42501") return json(403, { error: "forbidden" });
+  if (error.code === "P0001") {
+    for (const known of ["file_view_binding_changed", "file_view_file_changed", "file_view_not_eligible"]) {
+      if (message.includes(known)) return json(409, { error: known });
+    }
+    return json(400, { error: "invalid_request" });
+  }
+  log(`allow_file_view: ${where} failed (${error.code ?? "no code"})`);
+  return json(502, { error: "upstream_error" });
+};
 
 export async function allowDocumentFileView(deps: FileViewingDeps, input: AllowInput): Promise<Response> {
   const log = deps.log ?? (() => undefined);
+  const binding = {
+    p_estate_id: input.estateId, p_document_id: input.documentId, p_grantee_user_id: input.granteeUserId,
+    p_grant_id: input.grantId, p_file_version: input.fileVersion,
+  };
 
-  // The OWNER GATE FIRST. Nothing is read from storage for a caller this refuses.
-  const state = await readFileViewState(deps, input.documentId);
-  if (state instanceof Response) return state;
-  const grant = state.grants.find((g) => g.grantId.toLowerCase() === input.grantId.toLowerCase());
-  if (!grant || !grant.eligible) return json(409, { error: "file_view_not_eligible" });
-  if (state.fileVersion !== input.fileVersion) return json(409, { error: "file_view_file_changed" });
-  if (grant.allowed) return json(200, { result: "already_allowed", fileVersion: state.fileVersion });
+  // THE GATE FIRST: ownership, the five-part binding, eligibility and the version. Nothing is read from
+  // storage for a caller or a confirmation this refuses. It records the approval read as its own event.
+  const gate = await deps.rpc("authorize_document_file_approval_read", binding);
+  if (gate.error) return allowRefusal(gate.error, log, "approval read");
+  const row = firstRow(gate.data);
+  if (!row) return json(502, { error: "upstream_unexpected_shape" });
+  if (row.already_allowed === true) return json(200, { result: "already_allowed", fileVersion: input.fileVersion });
+  if (row.already_allowed !== false || typeof row.storage_path !== "string" || row.storage_path.length === 0) {
+    return json(502, { error: "upstream_unexpected_shape" });
+  }
 
-  // The owner may read their own file; the path comes from the owner's own authorized open.
-  const auth = await deps.rpc("authorize_document_file_open", { p_document_id: input.documentId });
-  const row = auth.error ? null : firstRow(auth.data);
-  if (!row || row.opener !== "owner" || typeof row.storage_path !== "string" || row.file_version !== input.fileVersion) {
-    // The version moved between the two reads, or the file is not one this door serves.
-    return json(409, { error: "file_view_file_changed" });
-  }
-  let bytes: Uint8Array | null;
-  try {
-    bytes = await deps.download(row.storage_path);
-  } catch {
-    bytes = null;
-  }
-  if (bytes == null) {
-    log("allow_file_view: stored object could not be read");
+  const read = await readBounded(deps, row.storage_path, row.stored_size_bytes, ceilingOf(row));
+  if (!read.ok) {
+    log(`allow_file_view: stored object not read (${read.why})`);
     return json(502, { error: "storage_error" });
   }
-  const digest = await deps.sha256Hex(bytes);
+  const digest = await deps.sha256Hex(read.bytes);
+  if (!DIGEST_RE.test(digest)) return json(502, { error: "storage_error" });
 
-  const r = await deps.rpc("allow_document_file_view", {
-    p_grant_id: input.grantId, p_file_version: input.fileVersion, p_content_sha256: digest,
-  });
-  if (r.error) {
-    const message = r.error.message ?? "";
-    if (r.error.code === "42501") return json(403, { error: "forbidden" });
-    if (r.error.code === "P0001" && message.includes("file_view_file_changed")) return json(409, { error: "file_view_file_changed" });
-    if (r.error.code === "P0001" && message.includes("file_view_not_eligible")) return json(409, { error: "file_view_not_eligible" });
-    log(`allow_file_view: failed (${r.error.code ?? "no code"})`);
-    return json(r.error.code === "P0001" ? 400 : 502, { error: r.error.code === "P0001" ? "invalid_request" : "upstream_error" });
-  }
+  // The routine asks everything again under the estate lock, with the digest the SERVER established.
+  const r = await deps.rpc("allow_document_file_view", { ...binding, p_content_sha256: digest });
+  if (r.error) return allowRefusal(r.error, log, "allow");
   if (r.data !== "allowed" && r.data !== "already_allowed") return json(502, { error: "upstream_unexpected_shape" });
   return json(200, { result: r.data, fileVersion: input.fileVersion });
 }

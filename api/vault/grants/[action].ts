@@ -23,8 +23,8 @@
  *   list_asset  { estateId, granteeUserId }                               -> { grants: [] }  (RLS-scoped, category grants, active)
  *   update_asset    { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, category)
  *   update_document { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, document)
- *   file_view_state    { documentId }                                    -> { fileVersion, grants: [{ grantId, eligible, allowed }] }  (owner)
- *   allow_file_view    { documentId, grantId, fileVersion }              -> { result, fileVersion }  (owner; 409 if the file changed or the grant is not eligible)
+ *   file_view_state    { documentId }                                    -> { estateId, documentId, fileVersion, grants: [{ grantId, granteeUserId, eligible, allowed }] }  (owner)
+ *   allow_file_view    { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result, fileVersion }  (owner; 409 file_view_binding_changed | file_view_file_changed | file_view_not_eligible)
  *   turn_off_file_view { grantId }                                       -> { result }  (owner)
  *   open_file          { documentId }                                    -> the file's bytes, or 404 file_not_available (no reason given)
  * Errors (RPC SQLSTATE -> HTTP, message passed through): 42501->403, 23505->409, P0001->400,
@@ -35,7 +35,6 @@ import { enforce } from "../../../lib/rateLimit.js";
 import { verifyJwt, getAuthedSupabaseClient, AuthError } from "../../../lib/auth.js";
 import type { PostgrestError } from "@supabase/supabase-js";
 import { type GrantRow, toGrantWire, grantRpcErrorResponse } from "../../../lib/grants.js";
-import { createClient } from "@supabase/supabase-js";
 import {
   type FileViewingDeps, allowDocumentFileView, openDocumentFile, readFileViewState, turnOffDocumentFileView,
 } from "../../../lib/vault/fileViewing.js";
@@ -54,19 +53,30 @@ function fileViewingDeps(jwt: string): FileViewingDeps {
       const { data, error } = await authed.rpc(fn, args);
       return { data, error: error ? { code: error.code, message: error.message } : null };
     },
-    download: async (path) => {
+    openObject: async (path, signal) => {
       const supabaseUrl = process.env.SUPABASE_URL;
       const serviceKey = process.env.SUPABASE_SECRET_KEY;
       if (!supabaseUrl || !serviceKey) {
         console.error("vault file viewing: SUPABASE_URL / SUPABASE_SECRET_KEY not configured");
         return null;
       }
-      const admin = createClient(supabaseUrl, serviceKey, {
-        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      // A STREAMED read (not the SDK's buffered download), so lib/vault/fileViewing.ts can stop the
+      // transfer the moment it exceeds the ceiling, and on its time limit. Same object endpoint and
+      // same service credential the SDK would use; the path is the one a routine just authorized.
+      const url = `${supabaseUrl.replace(/\/+$/, "")}/storage/v1/object/${DOCUMENTS_BUCKET}/${path.split("/").map(encodeURIComponent).join("/")}`;
+      const res = await fetch(url, {
+        method: "GET", signal, redirect: "error", cache: "no-store",
+        headers: { Authorization: `Bearer ${serviceKey}`, apikey: serviceKey },
       });
-      const { data: blob, error } = await admin.storage.from(DOCUMENTS_BUCKET).download(path);
-      if (error || !blob) return null;
-      return new Uint8Array(await blob.arrayBuffer());
+      if (!res.ok || res.body == null) {
+        await res.body?.cancel().catch(() => undefined);
+        return null;
+      }
+      const declared = res.headers.get("content-length");
+      return {
+        declaredLength: declared != null && /^[0-9]+$/.test(declared) ? Number(declared) : null,
+        body: res.body as ReadableStream<Uint8Array>,
+      };
     },
     sha256Hex: async (bytes) => {
       const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
@@ -200,19 +210,20 @@ export async function POST(req: Request): Promise<Response> {
     return openDocumentFile(fileViewingDeps(user.jwt), documentId);
   }
   if (action === "file_view_state") {
-    //   { documentId } -> { fileVersion, grants: [{ grantId, eligible, allowed }] }   (owner only)
+    //   { documentId } -> { estateId, documentId, fileVersion, grants: [{ grantId, granteeUserId, eligible, allowed }] }   (owner only)
     const documentId = typeof o.documentId === "string" ? o.documentId.trim() : "";
     if (!UUID_RE.test(documentId)) return errorResponse(400, "invalid_request");
     const state = await readFileViewState(fileViewingDeps(user.jwt), documentId);
     return state instanceof Response ? state : jsonResponse(200, state);
   }
   if (action === "allow_file_view") {
-    //   { documentId, grantId, fileVersion } -> { result: "allowed" | "already_allowed", fileVersion }
-    const documentId = typeof o.documentId === "string" ? o.documentId.trim() : "";
-    const grantId = typeof o.grantId === "string" ? o.grantId.trim() : "";
+    //   { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result: "allowed" | "already_allowed", fileVersion }
+    //   ALL FIVE are what the owner's confirmation was shown for; none is defaulted or looked up here.
+    const id = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+    const estateId = id(o.estateId), documentId = id(o.documentId), granteeUserId = id(o.granteeUserId), grantId = id(o.grantId);
     const fileVersion = typeof o.fileVersion === "number" && Number.isInteger(o.fileVersion) && o.fileVersion >= 1 ? o.fileVersion : null;
-    if (!UUID_RE.test(documentId) || !UUID_RE.test(grantId) || fileVersion === null) return errorResponse(400, "invalid_request");
-    return allowDocumentFileView(fileViewingDeps(user.jwt), { documentId, grantId, fileVersion });
+    if (![estateId, documentId, granteeUserId, grantId].every((v) => UUID_RE.test(v)) || fileVersion === null) return errorResponse(400, "invalid_request");
+    return allowDocumentFileView(fileViewingDeps(user.jwt), { estateId, documentId, granteeUserId, grantId, fileVersion });
   }
   if (action === "turn_off_file_view") {
     //   { grantId } -> { result: "turned_off" | "already_off" }
