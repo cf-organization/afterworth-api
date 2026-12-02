@@ -105,6 +105,18 @@ jobs:
       - name: Vault file viewing (container)
         run: npm run verify:vault-file-viewing
 
+      # Death-verification evidence, read back (migration 0074). Builds a throwaway Postgres from
+      # db/bootstrap + 0074, opens cases and attaches, reviews and decides through the real routines, and
+      # proves: a designee reads their own attachment with its title; a co-fiduciary's undisclosed
+      # document is listed with a null id and title; submitted_by_me is about the caller; nothing about
+      # review appears, before or after an admin review; the owner, a beneficiary, a professional, a
+      # stranger, a revoked designee, another estate's executor and a nonexistent case all get the
+      # byte-identical refusal; a read writes nothing; and open, verified, rejected and cancelled cases
+      # all answer. It then runs every SQL block in docs/death-evidence-read.md verbatim, including the
+      # rollback. Exits 2 without Docker.
+      - name: Death-verification evidence read (container)
+        run: npm run verify:death-evidence-read
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:

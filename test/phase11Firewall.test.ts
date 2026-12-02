@@ -317,9 +317,19 @@ describe("4 · a fiduciary designation confers capacity, never disclosure", () =
      * forbidden-vocabulary scan) and mutation-proven by five `p11i-workspace-leaks-*` classes.
      * "Capacity gates a read" is NOT the same claim as "capacity is a tier", and the distinction
      * is the entire subject of Phase 11-I.
+     *
+     * ★ WIDENED FOR MIGRATION 0074, AS THE SAME KIND OF READ. `death_evidence_read.sql` lets a
+     * fiduciary read back what is attached to THEIR case: the case status, and per attachment an id,
+     * a time and whether the caller attached it. Capacity decides who may ask; it discloses no
+     * document. A document id and title appear only when the canonical document rule
+     * (`can_access_document`) or the caller's own upload already discloses that document — capacity
+     * is never the reason. Proven by execution in scripts/verifyDeathEvidenceRead.mjs (a
+     * co-fiduciary's undisclosed attachment comes back with both null) and by its mutants ("every
+     * attachment is treated as disclosed", "a document uploaded by ANY fiduciary is disclosed").
      */
     expect(executorGated.map((e) => e.file).sort()).toEqual(
       [
+        "death_evidence_read.sql",
         "death_verification.sql",
         "executor_workspace.sql",
         "preview_required_verification_level.sql",
