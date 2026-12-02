@@ -90,6 +90,12 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
     // sanctioned NON-disclosure consumer. It is exempt from the only-as-an-argument rule below
     // (it decides transitions, not disclosure) and carries its own dedicated rules in section 6.
     "release_safety.sql",
+    // ★ 0072. Vault file viewing is a DISCLOSURE consumer and is held to the argument-only rule below
+    //   like every other one: `file_view_eligible` passes the seam into the predicate with the grant's
+    //   own condition, and the "no new approval after release" gate asks the predicate whether the
+    //   after-death condition is satisfied. Its first draft compared the state word locally
+    //   (`= 'released'`); this audit refused it, and the comparison was removed rather than exempted.
+    "vault_file_viewing.sql",
   ] as const;
 
   /** Files that legitimately WRITE or gate on the lifecycle rather than disclose from it. */
@@ -152,6 +158,21 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
     "owner_notice_reissue.sql",
   ];
 
+  /**
+   * ★ 0072 ADDS A FOURTH PRIVILEGE, THE NARROWEST: REACTING to the table without reading or writing it.
+   *
+   * A file-view approval must END when eligibility is lost, including when a release condition stops
+   * being satisfied with no owner action — and the only place every such change passes through is the
+   * lifecycle TABLE. So `vault_file_viewing.sql` attaches one AFTER trigger to it. The trigger's
+   * function re-evaluates approvals through `file_view_eligible`, which reaches the lifecycle through
+   * the reader and the predicate like any disclosure consumer; it never selects from the table, and
+   * never inserts, updates or deletes a row of it.
+   *
+   * Adding the file to `LIFECYCLE_TABLE_READERS` would have granted it SELECT against the table, which
+   * it does not need. The test below holds it to trigger statements and nothing else.
+   */
+  const LIFECYCLE_TABLE_REACTORS = ["vault_file_viewing.sql"];
+
   const namesTheReader = (code: string) => /\bpublic\.estate_lifecycle_state\s*\(/.test(code);
   const namesTheTable = (code: string) => /\bpublic\.estate_lifecycle\b(?!_state)/.test(code);
 
@@ -161,9 +182,30 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
   });
 
   it("only the lifecycle modules and the sanctioned table readers touch the TABLE", () => {
-    const permitted = [...LIFECYCLE_MODULES, ...LIFECYCLE_TABLE_READERS];
+    const permitted = [...LIFECYCLE_MODULES, ...LIFECYCLE_TABLE_READERS, ...LIFECYCLE_TABLE_REACTORS];
     const offenders = sources.filter((s) => !permitted.includes(s.file) && namesTheTable(s.code));
     expect(offenders.map((o) => o.file)).toEqual([]);
+  });
+
+  it("a table REACTOR names the lifecycle table only to attach or drop its trigger — never to read or write it", () => {
+    for (const file of LIFECYCLE_TABLE_REACTORS) {
+      const src = sources.find((s) => s.file === file);
+      expect(src, `${file} is listed as a lifecycle table reactor but was not found`).toBeDefined();
+      const mentions = [...src!.code.matchAll(/\bpublic\.estate_lifecycle\b(?!_state)/g)];
+      expect(mentions.length, `${file} does not name the table at all`).toBeGreaterThan(0); // positive control
+      for (const m of mentions) {
+        // Each mention must be the tail of `… trigger … on public.estate_lifecycle`.
+        const before = src!.code.slice(Math.max(0, m.index! - 160), m.index!);
+        const statement = before.slice(Math.max(before.lastIndexOf(";"), 0));
+        expect(statement, `${file}: the table is named outside a trigger statement`).toMatch(/\b(create|drop)\s+trigger\b[\s\S]*\bon\s+$/i);
+      }
+      expect(src!.code).not.toMatch(/\b(from|join|into|update)\s+public\.estate_lifecycle\b(?!_state)/i);
+      expect(src!.code).not.toContain("apply_estate_lifecycle_transition");
+    }
+    // The matcher can say no: a read and a write are both caught.
+    expect(/\b(from|join|into|update)\s+public\.estate_lifecycle\b(?!_state)/i.test("select 1 from public.estate_lifecycle l")).toBe(true);
+    expect(/\b(from|join|into|update)\s+public\.estate_lifecycle\b(?!_state)/i.test("update public.estate_lifecycle set state = 'released'")).toBe(true);
+    expect(/\b(from|join|into|update)\s+public\.estate_lifecycle\b(?!_state)/i.test("from public.estate_lifecycle_state(e)")).toBe(false);
   });
 
   it("every sanctioned table reader is READ-ONLY against the lifecycle", () => {

@@ -91,6 +91,20 @@ jobs:
       - name: Live file protection (container)
         run: npm run verify:live-file-protection
 
+      # Vault file viewing (migration 0072). Builds a throwaway Postgres from db/bootstrap + 0065 + 0070 +
+      # 0072 and proves the acceptance cases recorded with the approved rule: who may open a file, that a
+      # loss of eligibility ends the approval for good (through the routines AND by a direct table write),
+      # that an edit which never changes eligibility ends nothing, that a replaced file needs fresh
+      # approval, that every refusal is the same, and — with two connections and an observed wait — that
+      # Allow and a loss of eligibility are ordered. Through role-switched sessions under Supabase-style
+      # default privileges it proves that a signed-in client cannot attest a digest, a content mismatch or
+      # a release, and that the server connection can act only on a row a person's own session created.
+      # It drives lib/vault/fileViewing.ts itself against that database to prove a spent, outdated or
+      # expired confirmation reference cannot restore access. It then runs every SQL block in
+      # docs/vault-file-viewing.md verbatim, including the rollback. Exits 2 without Docker.
+      - name: Vault file viewing (container)
+        run: npm run verify:vault-file-viewing
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:
