@@ -96,6 +96,11 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
     //   after-death condition is satisfied. Its first draft compared the state word locally
     //   (`= 'released'`); this audit refused it, and the comparison was removed rather than exempted.
     "vault_file_viewing.sql",
+    // ★ 0073. Asset leads are open only once the estate is released after verified death. The module
+    //   asks that in ONE place (`asset_leads_open`), of the canonical predicate, with the seam as its
+    //   lifecycle argument — and is held to the argument-only rule below like every disclosure
+    //   consumer. It never compares the state word and never names the lifecycle table.
+    "asset_leads.sql",
   ] as const;
 
   /** Files that legitimately WRITE or gate on the lifecycle rather than disclose from it. */
