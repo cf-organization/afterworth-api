@@ -19,12 +19,30 @@ document, on top of a currently released, document-specific `full_detail` grant.
 The four actions live on the grants route because the deployment is at the Hobby 12-function ceiling. No
 function was added.
 
-## One addition to the approved design
+## Owner viewing — approved 2026-12-01
 
-The design record put "the owner opening their own file" out of scope. This change includes it: the estate
-owner may open a file under their own estate's Vault through the same endpoint, with no approval. The
-storage read policy already permits the owner to read those objects; the endpoint adds the audit record of
-each open. **This is a product addition and is called out for the owner's confirmation.**
+An authenticated owner may open their own Vault file, in their own estate, through the same audited
+endpoint, with no approval. Each open is recorded. Grantee viewing stays a separate, default-off decision
+for one person, one document, one grant and one file version.
+
+## After the owner's death — decided 2026-12-01, NOT in 0072
+
+0072 allows an approval only against a grant that is eligible NOW, and records none once the estate is
+released. So under 0072 alone, a grant released *after verified death* can never carry file viewing.
+
+The owner's decision, to be implemented and demonstrated in Block 3 as its own migration:
+
+- The owner may authorize a named person **in advance**, for a specific file version, on a
+  document-specific `full_detail` grant whose release condition is verified death.
+- It is a **pending instruction, never current access.** Only verified estate release, plus every
+  remaining check, can make it usable. A reported death or an open challenge window is not enough.
+- The owner can cancel it in advance. A replaced file, a revoked or reassigned grant, sealing, or a
+  disqualifying downgrade cancels it **permanently**.
+- An executor or professional cannot create or widen it after death.
+- Approvals on immediate grants that legitimately survive release (0072's behaviour) are preserved.
+
+**0072 is not broadened to do this.** Nothing in this change creates, stores or honours an advance
+instruction.
 
 ## What happens in each order of rollout
 
@@ -32,7 +50,7 @@ The code and the migration can arrive in either order, and each half alone chang
 
 | State | Documents list | Owner's sharing panel | Opening a file |
 |---|---|---|---|
-| Code deployed, 0072 **not** applied | loads; nothing marked openable | no file-viewing control (the state read fails and the app hides it) | `404 file_not_available` |
+| Code deployed, 0072 **not** applied | loads; nothing marked openable | no file-viewing control (the state read fails and the app hides it) | refused for everyone, the owner included: `404 file_not_available`; no stored object is read |
 | 0072 applied, old code | unchanged | unchanged | not reachable |
 | Both | `canOpenFile` per row | Allow / Turn off per person | decided per request |
 

@@ -200,6 +200,9 @@ try {
   const firstRow = (sql) => { const r = run(null, sql); if (!r.ok) throw new Error(`runbook query failed: ${r.err}`); return (r.rows[0] ?? []).join('|'); };
   const pre = firstRow(runbookSql('preflight-0072')).split('|');
   check(pre[0] === '0' && pre[1] === '0' && pre[2] === 'read committed', `the runbook preflight, before applying: nothing missing, nothing applied, read committed (${pre.slice(0, 3).join(' | ')})`);
+  // On the database as it is BEFORE 0072, the routines an open or an Allow must pass through do not exist.
+  const before = ['authorize_document_file_open', 'document_file_view_state'].map((fn) => run(OWNER, `select * from public.${fn}('${D(1)}')`));
+  check(before.every((r) => !r.ok && /does not exist/.test(r.err)), 'before 0072: an owner calling the open or the panel-state routine gets "does not exist" — there is nothing to authorize a read');
   const sql0072 = readFileSync(M0072, 'utf8');
   must(exec(['-1'], sql0072), '0072 on the bootstrap WITHOUT 0070, as one transaction');
   check(version(OLDDOC) === '1', 'a document that existed before 0072 is file version 1');

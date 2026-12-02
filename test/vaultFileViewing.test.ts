@@ -302,6 +302,45 @@ describe("the four route actions", () => {
   });
 });
 
+describe("★ a database WITHOUT migration 0072 — every byte-reading action fails closed", () => {
+  // What a caller gets when a routine does not exist: PostgREST answers PGRST202; a direct connection
+  // answers 42883. Both are scripted for EVERY routine at once, which is the real pre-0072 state.
+  const missing = (code: string) => ({ data: null, error: { code, message: "Could not find the function" } });
+  const without0072 = (code: string) =>
+    harness({ authorize: missing(code), confirm: missing(code), state: missing(code), allow: missing(code), turnOff: missing(code) });
+
+  it.each([["PGRST202"], ["42883"]])("open_file (%s): no stored object is read and no byte is sent — for an owner as for anyone", async (code) => {
+    const h = without0072(code);
+    const r = await openDocumentFile(h.deps, DOC);
+    expect(r.status === 404 || r.status === 502).toBe(true);
+    expect(r.headers.get("Content-Type")).toBe("application/json");
+    expect(Buffer.from(await bytesOf(r)).includes(Buffer.from("%PDF"))).toBe(false);
+    expect(h.calls).toEqual(["authorize_document_file_open"]);
+  });
+
+  it.each([["PGRST202"], ["42883"]])("allow_file_view (%s): the owner gate cannot be passed, so nothing is read or recorded", async (code) => {
+    const h = without0072(code);
+    const r = await allowDocumentFileView(h.deps, { documentId: DOC, grantId: GRANT, fileVersion: 1 });
+    expect(r.status).toBe(502);
+    expect(h.calls).toEqual(["document_file_view_state"]);
+  });
+
+  it("positive control — the same harness DOES read the object once the routines answer", async () => {
+    const h = harness();
+    await openDocumentFile(h.deps, DOC);
+    expect(h.calls.some((c) => c.startsWith("download:"))).toBe(true);
+  });
+
+  it("the only two functions that can read a stored object are the two tested above", () => {
+    const lib = readFileSync(new URL("../lib/vault/fileViewing.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    const readers = [...lib.matchAll(/export async function (\w+)[\s\S]*?(?=\nexport |$)/g)].filter((m) => /deps\.download\(/.test(m[0])).map((m) => m[1]).sort();
+    expect(readers).toEqual(["allowDocumentFileView", "openDocumentFile"]);
+    const route = readFileSync(new URL("../api/vault/grants/[action].ts", import.meta.url), "utf8");
+    expect((route.match(/\.storage\.from\(/g) ?? []).length).toBe(1); // one storage read in the route file: the injected `download`
+    expect(readFileSync(new URL("../api/vault/documents.ts", import.meta.url), "utf8")).not.toMatch(/\.storage\b|createClient/);
+  });
+});
+
 describe("source of truth", () => {
   it("db/functions/vault_file_viewing.sql is the migration's own text below its prerequisite guard", () => {
     const migration = readFileSync(new URL("../db/migrations/0072_20261201_vault_file_viewing.sql", import.meta.url), "utf8");
