@@ -54,6 +54,7 @@ const DELETE = "  delete from public.asset_recovery_claim_draft_evidence e\n   w
 const INSERT_TAIL = "  select dr.id, sel.doc_id, v_uid from unnest(v_add) as sel(doc_id)\n  on conflict (draft_id, doc_id) do nothing;";
 const AUDIT_META = "jsonb_build_object('recovery_id', r.id, 'draft_id', dr.id, 'version', dr.version, 'result', v_result,\n                       'added', v_added, 'removed', v_removed,\n                       'preserved', cardinality(v_existing) - v_removed)";
 const DRAFT_SELECT = "  select * into dr from public.asset_recovery_claim_drafts where recovery_id = r.id for update;";
+const COUNT_BLOCK = "  -- ONLY NOW the size of the result. Every requested addition and removal has been authorized above, so\n  -- the limit can never answer for a request that is refused on its authorization: what an unauthorized\n  -- request is told does not depend on how many documents are attached.\n  if (select count(*) from (select unnest(v_existing) union select unnest(v_add)) as after_change(doc_id)\n       where not (after_change.doc_id = any (v_remove))) > 20 then\n    raise exception 'too_much_evidence' using errcode = 'P0001';\n  end if;\n";
 const COUNT = "  if (select count(*) from (select unnest(v_existing) union select unnest(v_add)) as after_change(doc_id)\n       where not (after_change.doc_id = any (v_remove))) > 20 then";
 const ITEM_OK = "then jsonb_build_object('doc_id', x.doc_id, 'title', x.title, 'usable', true, 'added_by_me', x.added_by_me)";
 const ITEM_NO = "else jsonb_build_object('doc_id', null, 'title', null, 'usable', false, 'added_by_me', x.added_by_me) end";
@@ -105,6 +106,14 @@ if (process.argv.includes('--mutants')) {
     ['removal of an unattached id is silently accepted', R(REMOVE_RULE, REMOVE_RULE.replace("where not (sel.doc_id = any (v_existing))\n                 or not public.asset_lead_can_review_document", 'where not public.asset_lead_can_review_document'))],
     ['removal of an unattached id is told apart', R(REMOVE_RULE, "              where not (sel.doc_id = any (v_existing))) then\n    raise exception 'evidence_not_attached' using errcode = 'P0001';\n  end if;\n  if exists (select 1 from unnest(v_remove) as sel(doc_id)\n" + REMOVE_RULE)],
     ['the same id in add and remove is not a conflict', R('  if v_add && v_remove then', '  if false then')],
+    ['the count check is moved back before authorization', (s) => s.replace(COUNT_BLOCK, '').replace('  -- Ordered against any change to who may open a file in this estate (0072\'s own lock).\n  perform public.file_view_take_locks(r.estate_id);\n  -- One answer for "cannot review', COUNT_BLOCK + '  -- Ordered against any change to who may open a file in this estate (0072\'s own lock).\n  perform public.file_view_take_locks(r.estate_id);\n  -- One answer for "cannot review')],
+    ['the count is consulted before the removal check', (s) => s.replace(COUNT_BLOCK, '').replace('  -- One answer for "not attached"', COUNT_BLOCK + '  -- One answer for "not attached"')],
+    // NOT a mutant HERE: moving the count check after the write changes no database outcome — its raise aborts
+    // the whole call, so the draft, attachments, version and audit row written earlier in that call are rolled
+    // back, and "nothing changes" (checked byte for byte at the boundary) still holds. It was run, it survived
+    // (exit 0), and it is recorded as EQUIVALENT for this verifier. The SOURCE order is pinned instead by
+    // test/recoveryClaimDrafts.test.ts ("checks in the owner-decided order … nothing written before all
+    // pass"), which this mutation fails.
     ['the evidence limit counts only what is added', R(COUNT, '  if cardinality(v_add) > 20 then')],
     ['the evidence limit ignores removals', R(COUNT, '  if (select count(*) from (select unnest(v_existing) union select unnest(v_add)) as after_change(doc_id)) > 20 then')],
     ['21 attachments are accepted', R(COUNT, COUNT.replace('> 20 then', '> 21 then'))],
@@ -214,12 +223,17 @@ const U = (n) => `0a750000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const OWNER = U(1), EXEC = U(2), EXEC2 = U(3), TRUSTEE = U(4), BEN = U(5), PRO = U(6), STRANGER = U(7), OTHER_OWNER = U(8), OTHER_EXEC = U(9);
 const ESTATE = '0e750000-0000-4000-8000-000000000001', ESTATE2 = '0e750000-0000-4000-8000-000000000002';
 const D = (n) => `0d750000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const DOC_EXEC = D(1), DOC_G = D(2), DOC_V = D(3), DOC_TITLE = D(4), DOC_NEVER = D(5), DOC_FOREIGN = D(6), DOC_EXEC_FOREIGN = D(7), DOC_EXEC2 = D(8), DOC_FOREIGN_OPEN = D(9), DOC_B = D(10), DOC_SHARE = D(11);
-const TITLE = { [DOC_EXEC]: 'Harbor statement KXQ-1', [DOC_G]: 'Granted letter KXQ-2', [DOC_V]: 'Viewable deed KXQ-3', [DOC_TITLE]: 'Title-only policy KXQ-4', [DOC_NEVER]: 'Sealed will KXQ-5', [DOC_FOREIGN]: 'Other estate file KXQ-6', [DOC_EXEC_FOREIGN]: 'Own upload elsewhere KXQ-7', [DOC_EXEC2]: 'Second statement KXQ-8', [DOC_FOREIGN_OPEN]: 'Openable elsewhere KXQ-9', [DOC_B]: 'B upload KXQ-10', [DOC_SHARE]: 'Shared deed KXQ-11' };
+const DOC_EXEC = D(1), DOC_G = D(2), DOC_V = D(3), DOC_TITLE = D(4), DOC_NEVER = D(5), DOC_FOREIGN = D(6), DOC_EXEC_FOREIGN = D(7), DOC_EXEC2 = D(8), DOC_FOREIGN_OPEN = D(9), DOC_B = D(10), DOC_SHARE = D(11), DOC_AONLY = D(12), DOC_XB = D(13);
+const XA = Array.from({ length: 14 }, (_, i) => D(40 + i));   // fourteen more of A's own uploads, for the 20-document boundary
+const TITLE = { [DOC_EXEC]: 'Harbor statement KXQ-1', [DOC_G]: 'Granted letter KXQ-2', [DOC_V]: 'Viewable deed KXQ-3', [DOC_TITLE]: 'Title-only policy KXQ-4', [DOC_NEVER]: 'Sealed will KXQ-5', [DOC_FOREIGN]: 'Other estate file KXQ-6', [DOC_EXEC_FOREIGN]: 'Own upload elsewhere KXQ-7', [DOC_EXEC2]: 'Second statement KXQ-8', [DOC_FOREIGN_OPEN]: 'Openable elsewhere KXQ-9', [DOC_B]: 'B upload KXQ-10', [DOC_SHARE]: 'Shared deed KXQ-11', [DOC_AONLY]: 'A-only note KXQ-12', [DOC_XB]: 'B second upload KXQ-13', ...Object.fromEntries(XA.map((d, i) => [d, `A extra ${i + 1} KXQ-A`])) };
 const GRANT_G2 = '0b750000-0000-4000-8000-000000000007', GRANT_SA = '0b750000-0000-4000-8000-000000000005', GRANT_SB = '0b750000-0000-4000-8000-000000000006', GRANT_FO = '0b750000-0000-4000-8000-000000000004', GRANT_G = '0b750000-0000-4000-8000-000000000001', GRANT_V = '0b750000-0000-4000-8000-000000000002', GRANT_TITLE = '0b750000-0000-4000-8000-000000000003';
 const NO_RECOVERY = '0c750000-0000-4000-8000-000000000999', NO_ESTATE = '0e750000-0000-4000-8000-000000000999';
 let REC, REC2;
-const NAMES = { [OWNER]: 'OWNER', [EXEC]: 'EXEC', [EXEC2]: 'EXEC2', [ESTATE]: 'ESTATE', ...Object.fromEntries(Object.keys(TITLE).map((d) => [d, Object.entries({ DOC_EXEC, DOC_G, DOC_V, DOC_TITLE, DOC_NEVER, DOC_FOREIGN, DOC_EXEC_FOREIGN, DOC_EXEC2, DOC_FOREIGN_OPEN, DOC_B, DOC_SHARE }).find(([, v]) => v === d)[0]])) };
+/** The documents added only for the 20-document boundary; listed as a set where they appear, so the other expectations stay exact. */
+const BOUNDARY = new Set([...XA, D(12), D(13)]);
+const core = (docs) => (docs ?? []).map((d) => d.doc_id).filter((id) => !BOUNDARY.has(id));
+const NAMED_DOCS = { DOC_EXEC, DOC_G, DOC_V, DOC_TITLE, DOC_NEVER, DOC_FOREIGN, DOC_EXEC_FOREIGN, DOC_EXEC2, DOC_FOREIGN_OPEN, DOC_B, DOC_SHARE, DOC_AONLY, DOC_XB };
+const NAMES = { [OWNER]: 'OWNER', [EXEC]: 'EXEC', [EXEC2]: 'EXEC2', [ESTATE]: 'ESTATE', ...Object.fromEntries(Object.entries(NAMED_DOCS).map(([k, v]) => [v, k])), ...Object.fromEntries(XA.map((d, i) => [d, `XA${i + 1}`])) };
 /** Measured output with every uuid replaced by a name (fixture) or a placeholder (generated): no id is printed. */
 const redact = (s) => String(s).replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (u) => NAMES[u] ? `<${NAMES[u]}>` : '<id>').replace(/\d{4}-\d{2}-\d{2}T[\d:.]+\+00:00/g, '<time>');
 const isId = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v ?? '');
@@ -292,7 +306,8 @@ try {
     ${designate(ESTATE, EXEC)} ${designate(ESTATE, EXEC2)} ${designate(ESTATE, TRUSTEE, 'trustee')} ${designate(ESTATE2, OTHER_EXEC, 'executor', OTHER_OWNER)}
     ${docRow(DOC_EXEC, EXEC, { kind: 'claim-evidence' })} ${docRow(DOC_EXEC2, EXEC, { kind: 'claim-evidence' })}
     ${docRow(DOC_G, OWNER)} ${docRow(DOC_V, OWNER)} ${docRow(DOC_TITLE, OWNER)} ${docRow(DOC_NEVER, OWNER, { sensitivity: 'sealed' })}
-    ${docRow(DOC_B, EXEC2, { kind: 'claim-evidence' })} ${docRow(DOC_SHARE, OWNER)}
+    ${docRow(DOC_B, EXEC2, { kind: 'claim-evidence' })} ${docRow(DOC_SHARE, OWNER)} ${docRow(DOC_AONLY, EXEC, { kind: 'claim-evidence' })} ${docRow(DOC_XB, EXEC2, { kind: 'claim-evidence' })}
+    ${XA.map((d) => docRow(d, EXEC, { kind: 'claim-evidence' })).join(' ')}
     ${docRow(DOC_FOREIGN, OTHER_OWNER, { estate: ESTATE2 })} ${docRow(DOC_EXEC_FOREIGN, EXEC, { estate: ESTATE2, kind: 'claim-evidence' })} ${docRow(DOC_FOREIGN_OPEN, OTHER_OWNER, { estate: ESTATE2 })}
     -- The executor can OPEN the files of DOC_G and DOC_V (full-detail document grants with the owner's live
     -- file-view approval, 0072). On DOC_TITLE they hold a full-detail grant and NO approval: the Vault shows
@@ -373,7 +388,8 @@ try {
   check(canSee(DOC_TITLE) === 't' && canSee(DOC_NEVER) === 'f', '…and the canonical document rule DOES disclose DOC_TITLE to A — a title without a readable file, which a can_access_document rule would wrongly accept');
   const o0 = opts(EXEC, REC);
   say(`     measured options (A): ${redact(o0.raw)}`);
-  check(keys(o0) === 'documents' && o0.documents.map((d) => d.doc_id).join() === [DOC_G, DOC_EXEC, DOC_EXEC2, DOC_SHARE, DOC_V].join() && o0.documents.every((d) => keys(d) === 'doc_id,title' && d.title === TITLE[d.doc_id]), 'options: exactly the five documents A can review in this estate, ordered by title, each {doc_id, title}');
+  check(keys(o0) === 'documents' && core(o0.documents).join() === [DOC_G, DOC_EXEC, DOC_EXEC2, DOC_SHARE, DOC_V].join() && o0.documents.filter((d) => BOUNDARY.has(d.doc_id)).map((d) => d.doc_id).sort().join() === [...XA, DOC_AONLY].sort().join() && o0.documents.every((d) => keys(d) === 'doc_id,title' && d.title === TITLE[d.doc_id]),
+    'options: exactly the documents A can review in this estate, ordered by title, each {doc_id, title} — the five used below in order, plus A\'s fifteen boundary uploads');
   check(![DOC_TITLE, DOC_EXEC_FOREIGN, DOC_NEVER, DOC_B, DOC_FOREIGN_OPEN].some((d) => o0.raw.includes(TITLE[d])), 'options leave out the title-only document, the sealed one, A\'s own upload in another estate, B\'s upload, and a file A can open only in another estate');
 
   // ══ the first save ══
@@ -398,7 +414,7 @@ try {
   say(`     measured a (B's draft evidence): ${redact(JSON.stringify(gB.draft?.evidence))}`);
   check(gB.draft?.evidence?.length === 1 && keys(gB.draft.evidence[0]) === 'added_by_me,doc_id,title,usable' && gB.draft.evidence[0].doc_id === null && gB.draft.evidence[0].title === null && gB.draft.evidence[0].usable === false && gB.draft.evidence[0].added_by_me === false,
     'a · B reads the item as {doc_id: null, title: null, usable: false, added_by_me: false}');
-  check(oB.documents?.map((d) => d.doc_id).join() === [DOC_B, DOC_SHARE].join() && lB.recoveries?.[0]?.id === REC, 'a · POSITIVE CONTROL: B\'s options DO list what B can review (B\'s own upload and the shared deed), and B\'s list shows the recovery');
+  check(core(oB.documents).join() === [DOC_B, DOC_SHARE].join() && (oB.documents ?? []).filter((d) => BOUNDARY.has(d.doc_id)).map((d) => d.doc_id).join() === DOC_XB && lB.recoveries?.[0]?.id === REC, 'a · POSITIVE CONTROL: B\'s options DO list what B can review (B\'s own upload and the shared deed), and B\'s list shows the recovery');
   const bText = [gB.raw, oB.raw, lB.raw].join('\n');
   check(g1.raw.includes(DOC_EXEC) && g1.raw.includes(TITLE[DOC_EXEC]), 'a · POSITIVE CONTROL: the same search finds D_A\'s id and title in A\'s response');
   check(!bText.includes(DOC_EXEC) && !bText.includes(TITLE[DOC_EXEC]), 'a · D_A\'s id and title appear NOWHERE in B\'s serialized get, options and list responses');
@@ -475,7 +491,7 @@ try {
     'e · A sees the two as {doc_id: null, title: null, usable: false, added_by_me: true}; D_A and the shared deed are still usable');
   check(![TITLE[DOC_G], TITLE[DOC_V], DOC_G, DOC_V].some((x) => gE1.raw.includes(x)), 'e · neither title nor id of the two is anywhere in A\'s ENTIRE serialized response');
   const oE = opts(EXEC, REC);
-  check(oE.documents.map((d) => d.doc_id).join() === [DOC_EXEC, DOC_EXEC2, DOC_SHARE].join(), 'e · options no longer list either');
+  check(core(oE.documents).join() === [DOC_EXEC, DOC_EXEC2, DOC_SHARE].join() && !oE.raw.includes(DOC_G) && !oE.raw.includes(DOC_V), 'e · options no longer list either');
   const fe0 = draftRow();
   const eRemoveG = fullError(EXEC, saveSql(REC, 7, 'Harbor Credit Union', 'Text-only save', [], [DOC_G])), eRemoveNone = fullError(EXEC, saveSql(REC, 7, 'Harbor Credit Union', 'Text-only save', [], [D(997)]));
   check(/^ERROR:\s+P0001: evidence_not_removable$/m.test(eRemoveG) && eRemoveG === eRemoveNone && save(EXEC, REC, 7, null, null, [], [DOC_V]).refused === 'evidence_not_removable', 'e · A trying to remove DOC_G or DOC_V → evidence_not_removable, byte-identical to removing a nonexistent id');
@@ -523,12 +539,12 @@ try {
   check(save(EXEC, REC, 8, 'x'.repeat(201), null).refused === 'institution_name_too_long' && save(EXEC, REC, 8, null, 'y'.repeat(2001)).refused === 'request_note_too_long' && draftRow() === fb, '201 → institution_name_too_long; 2001 → request_note_too_long; nothing changes');
   check(save(EXEC, REC, 8, `  ${'x'.repeat(200)}  `, null).version === 9, 'the limit is on the trimmed text (200 characters inside spaces is accepted)');
   const fresh = (n, from) => Array.from({ length: n }, (_, i) => D(from + i));
-  check(save(EXEC, REC, 9, null, null, fresh(16, 100)).refused === 'too_much_evidence' && save(EXEC, REC, 9, null, null, fresh(15, 100)).refused === 'evidence_not_usable',
-    'five attached + 16 new = 21 → too_much_evidence; + 15 = 20 passes the limit (and is then refused only because they do not exist)');
-  check(save(EXEC, REC, 9, null, null, fresh(16, 100), [DOC_SHARE]).refused === 'evidence_not_usable' && save(EXEC, REC, 9, null, null, [...fresh(15, 100), ...fresh(15, 100)]).refused === 'evidence_not_usable' && save(EXEC, REC, 9, null, null, [...fresh(15, 100), DOC_EXEC]).refused === 'evidence_not_usable',
-    'the limit counts what remains: 5 + 16 − 1 = 20 passes; 15 sent twice is 15; re-adding an attached document adds nothing');
+  check([fresh(16, 100), fresh(15, 100), [...fresh(15, 100), ...fresh(15, 100)], [...fresh(15, 100), DOC_EXEC]].every((add) => save(EXEC, REC, 9, null, null, add).refused === 'evidence_not_usable') && save(EXEC, REC, 9, null, null, fresh(16, 100), [DOC_SHARE]).refused === 'evidence_not_usable',
+    'additions that do not exist are refused on their authorization (evidence_not_usable) whatever the result would count — 21, 20, duplicates, with or without a removal (the boundary itself is proven below)');
   const empty = save(EXEC, REC, 9, '   ', '');
   const ge = get(EXEC, REC);
+  // The reference for 1d: B adding a document B cannot open, while the draft holds FIVE.
+  const refAdd5 = fullError(EXEC2, saveSql(REC, 10, null, null, [DOC_AONLY], []));
   check(empty.version === 10 && ge.draft.institution_name === null && ge.draft.request_note === null && ge.draft.evidence.length === 5 && /"institution_name": null/.test(ge.raw), 'a draft may be saved empty: whitespace and empty text become null — and its attachments are kept');
 
   // ══ revoked executor, everyone else ══
@@ -606,6 +622,40 @@ try {
   const tp = totals();
   must(psql(`delete from public.estate_assets where id = '${D(900)}';`), 'remove probe');
   check(tp !== t0 && tp.split('\n§\n')[0] !== t0.split('\n§\n')[0] && totals() === t0, 'POSITIVE CONTROL: adding one real asset DOES change the totals (and removing it restores them)');
+
+
+  // ══ the 20-document boundary: the count is never an oracle ══
+  say('\n── the 20-document boundary: authorization is decided before the count ──');
+  check(/^ERROR:\s+P0001: evidence_not_usable$/m.test(refAdd5), `reference: B adding a document B cannot open while the draft held five → evidence_not_usable (${refAdd5.split('\n')[0]})`);
+  const atNow = () => Number(q(`select count(*) from public.asset_recovery_claim_draft_evidence where draft_id = '${c1.draft_id}'`));
+  const verNow = () => Number(q(`select version from public.asset_recovery_claim_drafts where id = '${c1.draft_id}'`));
+  const fill = save(EXEC, REC, verNow(), 'Harbor Credit Union', NOTE, XA.slice(0, 20 - atNow()));
+  const V20 = verNow();
+  check(fill.result === 'saved' && atNow() === 20 && q(`select count(*) from public.asset_recovery_claim_draft_evidence where draft_id = '${c1.draft_id}' and doc_id = '${DOC_EXEC}'`) === '1' && review(DOC_EXEC, EXEC2) === 'f' && review(DOC_AONLY, EXEC2) === 'f' && review(DOC_XB, EXEC2) === 't' && review(DOC_B, EXEC2) === 't',
+    `the draft holds exactly 20 attachments (version ${V20}); D_HIDDEN = D_A is attached and B cannot open it; DOC_AONLY is NOT attached and B cannot open it; B can open DOC_XB (not attached) and DOC_B (attached)`);
+  const snap = () => draftRow() + '|' + q(`select count(*) from public.audit_logs`) + '|' + q(`select string_agg(doc_id || ':' || added_by || ':' || added_at, ',' order by doc_id) from public.asset_recovery_claim_draft_evidence where draft_id = '${c1.draft_id}'`);
+  const s20 = snap();
+  const asB = (add, remove) => fullError(EXEC2, saveSql(REC, V20, 'Harbor Credit Union', NOTE, add, remove));
+  const e1a = asB([], [DOC_EXEC]), e1b = asB([], [DOC_AONLY]);
+  say(`     measured 1a (remove attached, inaccessible): ${e1a.split('\n').join(' ⏎ ')}`);
+  say(`     measured 1b (remove absent, inaccessible):   ${e1b.split('\n').join(' ⏎ ')}`);
+  check(/^ERROR:\s+P0001: evidence_not_removable$/m.test(e1a) && !/DETAIL|HINT/.test(e1a) && e1a === e1b, '1a/1b · at 20: removing D_HIDDEN (attached) and removing an absent document B cannot open → the same evidence_not_removable, byte for byte (code, message, no detail, no hint)');
+  check(snap() === s20, '1a/1b · the draft is byte-identical afterwards: version, text, every evidence row with its added_by and added_at, and the audit count');
+  const e1c1 = asB([DOC_XB], [DOC_EXEC]), e1c2 = asB([DOC_XB], [DOC_AONLY]);
+  say(`     measured 1c (+ authorized add of DOC_XB):    ${e1c1.split('\n')[0]} · ${e1c2.split('\n')[0]}`);
+  check(e1c1 === e1a && e1c2 === e1a && snap() === s20, '1c · the same pair with an authorized addition (20 → 21 if the removal were ignored, 20 if allowed) → still the identical evidence_not_removable, and nothing changes: the count was not consulted first');
+  const e1d = asB([DOC_AONLY], []);
+  say(`     measured 1d (add inaccessible at 20):        ${e1d.split('\n')[0]}`);
+  check(e1d === refAdd5 && snap() === s20, '1d · at 20, adding a document B cannot open → evidence_not_usable, byte-identical to the same request at five attachments; nothing changes');
+  const e2 = asB([DOC_XB], []);
+  say(`     measured 2 (authorized add at 20):           ${e2.split('\n')[0]}`);
+  check(/^ERROR:\s+P0001: too_much_evidence$/m.test(e2) && snap() === s20, '2 · an AUTHORIZED addition at 20 with no removal → too_much_evidence; nothing changes');
+  const ok2 = save(EXEC2, REC, V20, 'Harbor Credit Union', NOTE, [DOC_XB], [DOC_B]);
+  const m2b = lastAudit();
+  say(`     measured 2 (authorized add + remove → 20):   ${redact(ok2.raw)} · attachments ${atNow()} · audit added ${m2b.added}, removed ${m2b.removed}, preserved ${m2b.preserved}`);
+  check(ok2.result === 'saved' && ok2.version === V20 + 1 && atNow() === 20 && m2b.added === 1 && m2b.removed === 1 && m2b.preserved === 19 && q(`select count(*) from public.asset_recovery_claim_draft_evidence where doc_id = '${DOC_B}'`) === '0',
+    '2 · an authorized addition with an authorized removal that nets to 20 → saved; 20 attachments; audit added 1, removed 1, preserved 19');
+  check(q(`select count(*) from public.asset_recovery_claim_draft_evidence where draft_id = '${c1.draft_id}' and doc_id = '${DOC_EXEC}'`) === '1', '…and D_HIDDEN is still attached through all of it');
 
   } catch (e) { check(false, `verification threw: ${e.message.slice(0, 300)}`); }
 

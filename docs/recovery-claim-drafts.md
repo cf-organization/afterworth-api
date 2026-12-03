@@ -13,6 +13,9 @@ project only; nothing here is authorised for production.
 - **0075 does not depend on 0074** (death-verification evidence read, PR #131) and does not call
   anything 0074 adds. The two can be applied in either order.
 
+*Revised again after owner follow-up (2026-12-03): the 20-document limit is now checked after every
+addition and removal has been authorized, never before.*
+
 ## What it adds
 
 A recovery (opened by `start_asset_recovery`) can now carry **one claim draft**: the institution, a
@@ -88,8 +91,9 @@ A pure read: no lock, no audit row, no file-open attempt.
     `{ "doc_id", "title", "usable": true, "added_by_me" }`;
   - otherwise → `{ "doc_id": null, "title": null, "usable": false, "added_by_me" }`.
 
-  `added_by_me` is on every item: whether the caller is the person who attached it. A co-executor's
-  document the caller cannot open is listed, with neither its id nor its title.
+  `added_by_me` is on every item: whether the caller is the person who attached it. **Co-executors see
+  a placeholder for each document they cannot open — `{doc_id: null, title: null, usable: false}` —
+  but never a hidden document's title or id.**
 
   **A title is never returned for a document the caller cannot currently review.** The title rule is
   `asset_lead_can_review_document` — 0072's own file-open resolver, or the executor's own
@@ -120,17 +124,22 @@ In order, after the gate:
 3. **Fields:** both text fields are trimmed and an empty value becomes `null`.
    `institution_name` over 200 characters → `institution_name_too_long`; `request_note` over 2000 →
    `request_note_too_long`.
-4. **Evidence:** nulls and duplicates are dropped from both arrays.
-   - The same id in both → `evidence_conflict`.
-   - More than 20 attachments after the change → `too_much_evidence`.
-   - Then 0072's per-estate file lock, and:
-   - every id to **add** must be in the recovery's estate and reviewable by the caller **now**, else
+4. **Evidence:** nulls and duplicates are dropped from both arrays, then, in this order:
+   - the same id in both → `evidence_conflict`;
+   - 0072's per-estate file lock;
+   - **every** id to **add** must be in the recovery's estate and reviewable by the caller **now**, else
      `evidence_not_usable` — one answer for "not reviewable", "no such document" and "another
      estate's". Adding one already attached changes nothing about it (it keeps who added it and when);
-   - every id to **remove** must be **currently attached and reviewable by the caller now**, else
+   - **every** id to **remove** must be **currently attached and reviewable by the caller now**, else
      `evidence_not_removable` — one answer for "not attached", "not reviewable", "no such document"
      and "another estate's". A person who has lost access to a document cannot remove it, and cannot
-     learn whether it was attached.
+     learn whether it was attached;
+   - **only then** the size of the result (attached − removed + added): more than 20 →
+     `too_much_evidence`.
+
+   The limit is counted last so it is never an oracle: an unauthorized request is refused on its
+   authorization, with the same bytes, whatever the count would have been. Nothing is written —
+   draft, attachments, version or audit — until every check has passed.
 5. **Write:** the draft is created at version 1 or updated with `version + 1`; the named documents are
    removed and the new ones added.
 6. **Audit:** one `asset_recovery.claim_draft_saved` row with `recovery_id`, `draft_id`, `version`,

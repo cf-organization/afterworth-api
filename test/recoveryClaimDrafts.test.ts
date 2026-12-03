@@ -182,4 +182,16 @@ describe("a save removes only what it names", () => {
     expect([...new Set([...save.matchAll(/raise exception '([a-z_]+)'/g)].map((m) => m[1]))].sort()).toEqual(
       ["draft_changed", "evidence_conflict", "evidence_not_removable", "evidence_not_usable", "institution_name_too_long", "request_note_too_long", "too_much_evidence"]);
   });
+  it("checks in the owner-decided order: authorization of every addition and removal BEFORE the count, and nothing written before all pass", () => {
+    const at = (needle: string) => { const i = save.indexOf(needle); expect(i, needle).toBeGreaterThan(-1); return i; };
+    const order = [
+      at("asset_recovery_claim_door(p_recovery_id, true)"), at("raise exception 'draft_changed'"), at("raise exception 'institution_name_too_long'"),
+      at("raise exception 'request_note_too_long'"), at("raise exception 'evidence_conflict'"), at("perform public.file_view_take_locks(r.estate_id);"),
+      at("raise exception 'evidence_not_usable'"), at("raise exception 'evidence_not_removable'"), at("raise exception 'too_much_evidence'"),
+      at("insert into public.asset_recovery_claim_drafts"),
+    ];
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    const firstWrite = Math.min(...[/insert into public\./, /update public\./, /delete from public\./, /write_audit/].map((re) => save.search(re)).filter((i) => i >= 0));
+    expect(firstWrite).toBeGreaterThan(at("raise exception 'too_much_evidence'"));
+  });
 });

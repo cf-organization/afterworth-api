@@ -34,6 +34,9 @@
 --   needs its id. Removing needs the document to be attached AND reviewable by the caller now — one
 --   answer, `evidence_not_removable`, for every other case — so a person who cannot see a document
 --   cannot remove it, nor learn whether it was attached.
+--   Every requested addition and removal is authorized BEFORE the size of the result is counted, so the
+--   20-document limit is never an oracle: an unauthorized request gets its authorization refusal,
+--   identically, however many documents are attached.
 --
 -- ★ A TITLE ONLY FOR A FILE THE CALLER CAN READ NOW. Every document title this module returns is
 --   decided by `asset_lead_can_review_document` (0072's own open resolver, or the executor's own
@@ -289,10 +292,6 @@ begin
     select coalesce(array_agg(e.doc_id), '{}'::uuid[]) into v_existing
       from public.asset_recovery_claim_draft_evidence e where e.draft_id = dr.id;
   end if;
-  if (select count(*) from (select unnest(v_existing) union select unnest(v_add)) as after_change(doc_id)
-       where not (after_change.doc_id = any (v_remove))) > 20 then
-    raise exception 'too_much_evidence' using errcode = 'P0001';
-  end if;
 
   -- Ordered against any change to who may open a file in this estate (0072's own lock).
   perform public.file_view_take_locks(r.estate_id);
@@ -306,6 +305,13 @@ begin
               where not (sel.doc_id = any (v_existing))
                  or not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then
     raise exception 'evidence_not_removable' using errcode = 'P0001';
+  end if;
+  -- ONLY NOW the size of the result. Every requested addition and removal has been authorized above, so
+  -- the limit can never answer for a request that is refused on its authorization: what an unauthorized
+  -- request is told does not depend on how many documents are attached.
+  if (select count(*) from (select unnest(v_existing) union select unnest(v_add)) as after_change(doc_id)
+       where not (after_change.doc_id = any (v_remove))) > 20 then
+    raise exception 'too_much_evidence' using errcode = 'P0001';
   end if;
 
   if dr.id is null then
