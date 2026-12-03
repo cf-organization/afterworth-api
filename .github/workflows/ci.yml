@@ -105,6 +105,31 @@ jobs:
       - name: Vault file viewing (container)
         run: npm run verify:vault-file-viewing
 
+      # Asset leads (migration 0073). Builds a throwaway Postgres from db/bootstrap + 0064–0069, 0071,
+      # 0072 + 0073 and proves through role-switched sessions: who sees which lead and which KEYS each
+      # copy has (absence, not null); that the complete discovery and readiness payloads are
+      # byte-identical while a lead is reported, investigated, given evidence, assigned or dismissed,
+      # change by exactly one asset on verification, and are unchanged by a recovery; who may act in
+      # which state; that no client role can reach the three tables or the internal routines; that
+      # nothing works before release; and — with two connections and an observed wait — that two
+      # verifications, two recoveries and a verification racing a dismissal are ordered. It then runs
+      # every SQL block in docs/asset-leads.md verbatim, including the rollback. Exits 2 without Docker.
+      - name: Asset leads (container)
+        run: npm run verify:asset-leads
+
+      # Recovery claim drafts (migration 0075, stacked on 0073). Builds a throwaway Postgres from
+      # db/bootstrap + 0064–0069, 0071, 0072, 0073 and 0075 — not 0074 — walks a lead to a recovery
+      # through 0073's real routines, and proves: one gate, 0073's executor rule, with one
+      # byte-identical refusal for everyone else on the three recovery routines and on the estate list;
+      # that a save removes only what it names, so a co-executor's document they cannot open survives
+      # every save and can be removed only by someone who can read it; added_by_me per caller; the
+      # version rule and one draft per recovery under two connections; a title only for a file the
+      # caller can read now (never from can_access_document); an audit row with counts and no text; pure
+      # reads; and that no inventory total moves. Runs every SQL block in docs/recovery-claim-drafts.md
+      # verbatim. Exits 2 without Docker.
+      - name: Recovery claim drafts (container)
+        run: npm run verify:recovery-claim-drafts
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:

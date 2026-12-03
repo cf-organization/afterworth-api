@@ -12,7 +12,9 @@
     "verify:contact-binding": "node scripts/verifyResolveMembershipContactBinding.mjs",
     "verify:inviter-privacy": "node scripts/verifyInviterNamePrivacy.mjs",
     "verify:live-file-protection": "node scripts/verifyLiveFileProtection.mjs",
-    "verify:vault-file-viewing": "node scripts/verifyVaultFileViewing.mjs"
+    "verify:vault-file-viewing": "node scripts/verifyVaultFileViewing.mjs",
+    "verify:asset-leads": "node scripts/verifyAssetLeads.mjs",
+    "verify:recovery-claim-drafts": "node scripts/verifyRecoveryClaimDrafts.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.106.2",
