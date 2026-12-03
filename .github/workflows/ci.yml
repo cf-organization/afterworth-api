@@ -117,6 +117,18 @@ jobs:
       - name: Asset leads (container)
         run: npm run verify:asset-leads
 
+      # Lead tasks (Block 5, migration 0077, stacked on 0073). Builds a throwaway Postgres from
+      # db/bootstrap + 0064–0069, 0071, 0072, 0073 and 0077 — not 0074, 0075 or 0076 — drives leads
+      # through 0073's real routines, and proves: an executor creates a task for the lead's assigned
+      # professional through 0073's lead door; only that professional — while still the lead's assignee —
+      # sees it and can save a finding and complete it; everyone else, the executor included, gets one
+      # byte-identical task_not_found; reassigning the lead ends the former assignee's access at once,
+      # also for a save already waiting on the lock, and does not hand the tasks to the new assignee; and a
+      # task changes no Vault access, names no document, and moves no lead status, asset, total or
+      # recovery. Runs every SQL block in docs/lead-tasks.md verbatim. Exits 2 without Docker.
+      - name: Lead tasks (container)
+        run: npm run verify:lead-tasks
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:
