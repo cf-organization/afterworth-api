@@ -317,6 +317,18 @@ describe("4 · a fiduciary designation confers capacity, never disclosure", () =
      * forbidden-vocabulary scan) and mutation-proven by five `p11i-workspace-leaks-*` classes.
      * "Capacity gates a read" is NOT the same claim as "capacity is a tier", and the distinction
      * is the entire subject of Phase 11-I.
+     *
+     * ★ WIDENED FOR MIGRATION 0074, AS THE SAME KIND OF READ. `death_evidence_read.sql` lets a
+     * fiduciary read back what is attached to THEIR case: the case status, and per attachment an id,
+     * a time and whether the caller attached it. Capacity decides who may ask; it discloses no
+     * document. A document id appears only when the Vault already shows the caller a row for that
+     * document, and a title only when the Vault shows them its real title (or it is their own
+     * upload) — one internal helper, `vault_document_disclosure`, states the Vault's rule, and
+     * capacity is never the reason. Proven by execution in scripts/verifyDeathEvidenceRead.mjs,
+     * which holds the helper to the Vault's own code for every pairing of document and category
+     * grant tier, and by its mutants ("every attachment is treated as fully disclosed", "a document
+     * uploaded by ANY fiduciary of the estate is disclosed", "the title is returned whenever
+     * can_access_document is true").
      */
     /**
      * ★ WIDENED IN 0073 (ASSET LEADS), BY AN OWNER DECISION, AND IT IS THE SECOND READ.
@@ -336,6 +348,7 @@ describe("4 · a fiduciary designation confers capacity, never disclosure", () =
     expect(executorGated.map((e) => e.file).sort()).toEqual(
       [
         "asset_leads.sql",
+        "death_evidence_read.sql",
         "death_verification.sql",
         "executor_workspace.sql",
         "preview_required_verification_level.sql",

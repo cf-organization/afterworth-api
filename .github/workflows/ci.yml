@@ -117,6 +117,20 @@ jobs:
       - name: Asset leads (container)
         run: npm run verify:asset-leads
 
+      # Death-verification evidence, read back (migration 0074). Builds a throwaway Postgres from
+      # db/bootstrap + 0074, opens cases and attaches, reviews and decides through the real routines, and
+      # proves: a designee reads their own attachment with its title; document id and title follow
+      # exactly what the Vault shows the same caller (title only at full detail, id only where the Vault
+      # lists a row, both null otherwise) — held to the Vault's own code, lib/vault/documentDisclosure.ts,
+      # for all 36 pairings of a document grant tier with a category grant tier; submitted_by_me is
+      # about the caller; nothing about review appears, before or after an admin review; the owner, a
+      # beneficiary, a professional, a stranger, a revoked designee, another estate's executor and a
+      # nonexistent case all get the byte-identical refusal; a read writes nothing; and open, verified,
+      # rejected and cancelled cases all answer. It then runs every SQL block in
+      # docs/death-evidence-read.md verbatim, including the rollback. Exits 2 without Docker.
+      - name: Death-verification evidence read (container)
+        run: npm run verify:death-evidence-read
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:

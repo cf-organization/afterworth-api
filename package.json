@@ -13,7 +13,8 @@
     "verify:inviter-privacy": "node scripts/verifyInviterNamePrivacy.mjs",
     "verify:live-file-protection": "node scripts/verifyLiveFileProtection.mjs",
     "verify:vault-file-viewing": "node scripts/verifyVaultFileViewing.mjs",
-    "verify:asset-leads": "node scripts/verifyAssetLeads.mjs"
+    "verify:asset-leads": "node scripts/verifyAssetLeads.mjs",
+    "verify:death-evidence-read": "node scripts/verifyDeathEvidenceRead.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.106.2",
