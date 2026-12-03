@@ -11,19 +11,34 @@
 --   (`asset_lead_for_action`) for creating a task. It changes no 0073 object. It does NOT depend on
 --   0074, 0075 or 0076.
 --
--- ★ WHAT THIS ADDS. One table, `asset_lead_tasks`, and five routines:
---     create_asset_lead_task(lead, instructions)         executor: give the lead's professional a task
+-- ★ WHAT THIS ADDS. One table, `asset_lead_tasks`; one column on 0073's `asset_leads`,
+--   `assignment_epoch`, kept by a trigger (0073's files and routines are untouched); a guard trigger
+--   that makes a completed task immutable; and six routines:
+--     prepare_asset_lead_task(lead)                      executor: who a new task would go to, and which assignment
+--     create_asset_lead_task(lead, text, assignee, n)    executor: give that assignment a task
 --     list_asset_lead_tasks(estate)                       executor: every task; professional: their own
 --     save_asset_lead_task_finding(task, version, text)   the task's assignee: record a finding
 --     complete_asset_lead_task(task, version)             the task's assignee: mark it done
 --     asset_lead_task_for_action(task)                    INTERNAL: the one door for the last two
 --
--- ★ THE TASK IS THE ASSIGNEE'S ONLY WHILE THE LEAD IS. A professional may see and act on a task only
---   while they are BOTH its assignee AND the lead's current assigned professional (and still an
---   approved professional of the estate). Reassigning the lead ends the former assignee's access at
---   once — and the new assignee is NOT given the old tasks (the fail-closed default; whether they
---   should be is an open owner decision). Everyone else who names a task — the executor included —
---   gets the ONE answer `task_not_found`, byte for byte.
+-- ★ A TASK BELONGS TO ONE ASSIGNMENT. Every change of a lead's assigned professional — assign,
+--   reassign, unassign — starts a NEW assignment: `asset_leads.assignment_epoch` goes up by one, so
+--   Avery → Blake → Avery is three assignments, not two. A task records the assignment it was made
+--   for, and it is CURRENT only while `task.assignee_id = lead.assigned_professional_id` AND
+--   `task.assignment_epoch = lead.assignment_epoch`. That one rule decides the professional's list,
+--   who may save or complete, and the executor's `assignee_is_current`. A professional may act only on
+--   a current task of their own (and while still an approved professional); everyone else who names a
+--   task — the executor included — gets the ONE answer `task_not_found`, byte for byte.
+--
+-- ★ OWNER DECISIONS, v1 (2026-12-03). A new assignee does not inherit a former assignee's tasks or
+--   findings. Assigning a lead back to a former professional does not restore their old tasks. A
+--   completed task and its finding are immutable — nobody can reopen or edit it, enforced by a table
+--   trigger as well as by the routines. Findings are never visible to the lead's reporter.
+--
+-- ★ NO TASK FOR A HAND-OFF THE EXECUTOR DID NOT SEE. The executor first asks who the task would go
+--   to (`prepare_asset_lead_task` → assignee and assignment number) and sends both back with the
+--   text. If the lead changed hands in between, the create is refused `assignment_changed` and writes
+--   nothing — no task and no audit row.
 --
 -- ★ A TASK IS WORK, NOT INVENTORY AND NOT ACCESS. It carries text only. Creating, saving or completing
 --   one changes nothing else: not the lead's status, not any asset, total, recovery or claim draft, and
@@ -54,12 +69,40 @@ begin
 end
 $guard$;
 
+-- ── asset_leads.assignment_epoch ────────────────────────────────────────────────────────────────
+-- Which assignment of the lead this is. 0 for a lead that has never changed hands; +1 on EVERY change of
+-- the assigned professional (assign, reassign, unassign), whoever makes it — 0073's own
+-- `assign_asset_lead` included, unchanged. Any other update keeps it as it was: it cannot be set by hand.
+alter table public.asset_leads add column if not exists assignment_epoch integer not null default 0;
+
+create or replace function public.asset_leads_assignment_epoch()
+ returns trigger
+ language plpgsql
+ set search_path to 'public'
+as $function$
+begin
+  if new.assigned_professional_id is distinct from old.assigned_professional_id then
+    new.assignment_epoch := old.assignment_epoch + 1;
+  else
+    new.assignment_epoch := old.assignment_epoch;
+  end if;
+  return new;
+end;
+$function$;
+revoke execute on function public.asset_leads_assignment_epoch() from public, anon, authenticated, service_role;
+
+drop trigger if exists asset_leads_assignment_epoch on public.asset_leads;
+create trigger asset_leads_assignment_epoch
+  before update on public.asset_leads
+  for each row execute function public.asset_leads_assignment_epoch();
+
 -- ── asset_lead_tasks ────────────────────────────────────────────────────────────────────────────
 create table if not exists public.asset_lead_tasks (
   id                  uuid        not null default gen_random_uuid(),
   estate_id           uuid        not null references public.estates(id) on delete cascade,
   lead_id             uuid        not null references public.asset_leads(id) on delete cascade,
   assignee_id         uuid        not null references auth.users(id),
+  assignment_epoch    integer     not null,
   instructions        text        not null,
   status              text        not null default 'open',
   finding             text,
@@ -84,9 +127,64 @@ comment on table public.asset_lead_tasks is
   'A task an executor gives the professional assigned to an asset lead (migration 0077). Text only: no '
   'document, asset or access. No client access.';
 
--- ── create_asset_lead_task(lead, instructions) → jsonb ──────────────────────────────────────────
--- Through 0073's lead door, so everyone but the executor gets exactly what that door gives them.
-create or replace function public.create_asset_lead_task(p_lead_id uuid, p_instructions text)
+-- ── a completed task is immutable ───────────────────────────────────────────────────────────────
+-- Owner decision (v1): nobody reopens or edits a completed task or its finding — not a routine, not a
+-- direct table write. (Deleting is left to the lead's and estate's own cascades.)
+create or replace function public.asset_lead_tasks_completed_guard()
+ returns trigger
+ language plpgsql
+ set search_path to 'public'
+as $function$
+begin
+  if old.status = 'completed' then
+    raise exception 'task_completed_immutable' using errcode = 'P0001';
+  end if;
+  return new;
+end;
+$function$;
+revoke execute on function public.asset_lead_tasks_completed_guard() from public, anon, authenticated, service_role;
+
+drop trigger if exists asset_lead_tasks_completed_guard on public.asset_lead_tasks;
+create trigger asset_lead_tasks_completed_guard
+  before update on public.asset_lead_tasks
+  for each row execute function public.asset_lead_tasks_completed_guard();
+
+-- ── prepare_asset_lead_task(lead) → jsonb ───────────────────────────────────────────────────────
+-- Who a new task on this lead would go to, and which assignment that is. The client shows the name
+-- beside its submit button and sends both back. Executor only, through 0073's lead door. Writes nothing.
+create or replace function public.prepare_asset_lead_task(p_lead_id uuid)
+ returns jsonb
+ language plpgsql
+ security definer
+ set search_path to 'public'
+as $function$
+declare a record;
+begin
+  a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);
+  if (a.o_lead).assigned_professional_id is null
+     or public.asset_lead_role((a.o_lead).estate_id, (a.o_lead).assigned_professional_id) is distinct from 'professional' then
+    raise exception 'lead_not_assigned' using errcode = 'P0001';
+  end if;
+  return jsonb_build_object(
+    'assignee', jsonb_build_object('user_id', (a.o_lead).assigned_professional_id,
+                                   'name', public.asset_lead_person_name((a.o_lead).assigned_professional_id)),
+    'assignment', (a.o_lead).assignment_epoch);
+end;
+$function$;
+revoke execute on function public.prepare_asset_lead_task(uuid) from public, anon, service_role;
+grant  execute on function public.prepare_asset_lead_task(uuid) to authenticated;
+
+-- ── create_asset_lead_task(lead, instructions, expected assignee, assignment) → jsonb ──────────
+-- Through 0073's lead door (estate lock, then the lead's row lock), so everyone but the executor gets
+-- exactly what that door gives them. In order, after the door: the assignment the executor saw must be
+-- the lead's assignment NOW (`assignment_changed`, and nothing is written); the assignee must still be
+-- an approved professional (`lead_not_assigned`); then the text; then the open-task limit.
+create or replace function public.create_asset_lead_task(
+  p_lead_id           uuid,
+  p_instructions      text,
+  p_expected_assignee uuid,
+  p_assignment        integer
+)
  returns jsonb
  language plpgsql
  security definer
@@ -98,6 +196,11 @@ declare
   v_id    uuid;
 begin
   a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);
+  -- The hand-off the executor saw must be the one that is current, on the LOCKED lead row.
+  if (a.o_lead).assigned_professional_id is distinct from p_expected_assignee
+     or (a.o_lead).assignment_epoch is distinct from p_assignment then
+    raise exception 'assignment_changed' using errcode = 'P0001';
+  end if;
   -- The task goes to the lead's CURRENT assigned professional, and only while they are one.
   if (a.o_lead).assigned_professional_id is null
      or public.asset_lead_role((a.o_lead).estate_id, (a.o_lead).assigned_professional_id) is distinct from 'professional' then
@@ -113,21 +216,22 @@ begin
     raise exception 'too_many_tasks' using errcode = 'P0001';
   end if;
 
-  insert into public.asset_lead_tasks (estate_id, lead_id, assignee_id, instructions, created_by)
-  values ((a.o_lead).estate_id, p_lead_id, (a.o_lead).assigned_professional_id, v_text, auth.uid())
+  insert into public.asset_lead_tasks (estate_id, lead_id, assignee_id, assignment_epoch, instructions, created_by)
+  values ((a.o_lead).estate_id, p_lead_id, (a.o_lead).assigned_professional_id, (a.o_lead).assignment_epoch, v_text, auth.uid())
   returning id into v_id;
   -- IDS ONLY: the instructions are never written to the audit log.
   perform public.write_audit('asset_lead.task_created', 'asset_lead_tasks', v_id, (a.o_lead).estate_id,
-    jsonb_build_object('task_id', v_id, 'lead_id', p_lead_id, 'assignee_id', (a.o_lead).assigned_professional_id));
+    jsonb_build_object('task_id', v_id, 'lead_id', p_lead_id, 'assignee_id', (a.o_lead).assigned_professional_id,
+                       'assignment', (a.o_lead).assignment_epoch));
   return jsonb_build_object('id', v_id, 'result', 'created');
 end;
 $function$;
-revoke execute on function public.create_asset_lead_task(uuid, text) from public, anon, service_role;
-grant  execute on function public.create_asset_lead_task(uuid, text) to authenticated;
+revoke execute on function public.create_asset_lead_task(uuid, text, uuid, integer) from public, anon, service_role;
+grant  execute on function public.create_asset_lead_task(uuid, text, uuid, integer) to authenticated;
 
 -- ── list_asset_lead_tasks(estate) → jsonb ───────────────────────────────────────────────────────
--- A PURE READ. The executor sees every task of the estate; a professional sees only the tasks given to
--- them on leads that are still theirs. No document, evidence, asset, recovery or draft is named.
+-- A PURE READ. The executor sees every task of the estate; a professional sees only their CURRENT
+-- tasks — given to them under the lead's present assignment. No document, evidence, asset, recovery or draft is named.
 create or replace function public.list_asset_lead_tasks(p_estate_id uuid)
  returns jsonb
  language plpgsql
@@ -153,7 +257,8 @@ begin
              'id', t.id, 'lead_id', t.lead_id, 'lead_summary', l.summary, 'instructions', t.instructions,
              'status', t.status, 'version', t.version, 'created_at', t.created_at,
              'assignee', jsonb_build_object('user_id', t.assignee_id, 'name', public.asset_lead_person_name(t.assignee_id)),
-             'assignee_is_current', l.assigned_professional_id is not distinct from t.assignee_id,
+             'assignee_is_current', l.assigned_professional_id is not distinct from t.assignee_id
+                                    and l.assignment_epoch = t.assignment_epoch,
              'finding', t.finding, 'finding_updated_at', t.finding_updated_at,
              'completed_by', case when t.completed_by is null then null else
                                jsonb_build_object('user_id', t.completed_by, 'name', public.asset_lead_person_name(t.completed_by)) end,
@@ -172,7 +277,8 @@ begin
       join public.asset_leads l on l.id = t.lead_id
      where t.estate_id = p_estate_id
        and t.assignee_id = v_uid
-       and l.assigned_professional_id = v_uid;
+       and l.assigned_professional_id = v_uid
+       and l.assignment_epoch = t.assignment_epoch;
   end if;
 
   return jsonb_build_object('viewer', v_role, 'tasks', v_out);
@@ -182,8 +288,9 @@ revoke execute on function public.list_asset_lead_tasks(uuid) from public, anon,
 grant  execute on function public.list_asset_lead_tasks(uuid) to authenticated;
 
 -- ── asset_lead_task_for_action(task) → asset_lead_tasks ─────────────────────────────────  [INTERNAL]
--- THE one door for acting on a task. The caller must be the task's assignee AND the lead's current
--- assigned professional AND an approved professional of the estate. Asked once before the locks (so an
+-- THE one door for acting on a task. The task must be CURRENT (its assignee is the lead's assigned
+-- professional, under the same assignment) and the caller must be that assignee and still an approved
+-- professional of the estate. Asked once before the locks (so an
 -- outsider never queues on an estate's lock), then AGAIN on the locked rows — estate lock, lead row,
 -- task row, in that order. Every failure of that question is the same `task_not_found`.
 create or replace function public.asset_lead_task_for_action(p_task_id uuid)
@@ -202,6 +309,7 @@ begin
   select * into t from public.asset_lead_tasks where id = p_task_id;
   select * into l from public.asset_leads where id = t.lead_id;
   if t.id is null or l.id is null or t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid
+     or l.assignment_epoch is distinct from t.assignment_epoch
      or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then
     raise exception 'task_not_found' using errcode = 'P0001';
   end if;
@@ -211,6 +319,7 @@ begin
   select * into t from public.asset_lead_tasks where id = p_task_id for update;
   -- AFTER the locks: the same question, on the rows as they are now.
   if t.id is null or l.id is null or t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid
+     or l.assignment_epoch is distinct from t.assignment_epoch
      or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then
     raise exception 'task_not_found' using errcode = 'P0001';
   end if;

@@ -6,10 +6,12 @@
  * 0074, 0075 or 0076 — seeds SYNTHETIC people (fixed uuids, example.test addresses — nobody real),
  * releases the estate the way the 0073 verifier does (an `estate_lifecycle` row in state 'released'),
  * and drives leads through 0073's REAL routines before proving what docs/lead-tasks.md says: who may
- * create, see and act on a task; the one byte-identical refusal; that reassigning the lead ends the
- * former assignee's access at once, also for a save already waiting on the lock; the version and
- * state rules; and that a task changes nothing else — no Vault access, no document in any response,
- * no lead status, asset, total or recovery.
+ * create, see and act on a task; the one byte-identical refusal; that every change of a lead's
+ * assignee is a new assignment (Avery → Blake → Avery included), so a create aimed at a hand-off that
+ * no longer exists writes nothing and a former assignee — even one assigned back — never acts on old
+ * tasks, also for a save already waiting on the lock; that a completed task is immutable; that the
+ * reporter never sees a finding; the version and state rules; and that a task changes nothing else —
+ * no Vault access, no document in any response, no lead status, asset, total or recovery.
  *
  * ★ auth.uid() READS A SESSION SETTING — verification-only. Every call is its own psql connection.
  * ★ IT CANNOT BE POINTED AT A REAL DATABASE. It talks only to the container it created (aw-b5-…),
@@ -38,10 +40,13 @@ const say = (m) => console.log(m);
 const RUNBOOK = join(ROOT, 'docs/lead-tasks.md');
 const runbookSql = (marker) => { const m = [...readFileSync(RUNBOOK, 'utf8').matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]).filter((b) => b.startsWith(`-- ${marker}`)); if (m.length !== 1) throw new Error(`runbook block "${marker}" found ${m.length} times`); return m[0]; };
 
-const PRE = "  if t.id is null or l.id is null or t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then\n    raise exception 'task_not_found' using errcode = 'P0001';\n  end if;\n\n  perform public.asset_leads_take_lock(t.estate_id);";
-const POST = "  -- AFTER the locks: the same question, on the rows as they are now.\n  if t.id is null or l.id is null or t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then\n    raise exception 'task_not_found' using errcode = 'P0001';\n  end if;";
-const COND = "t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional'";
-const PROF_WHERE = "     where t.estate_id = p_estate_id\n       and t.assignee_id = v_uid\n       and l.assigned_professional_id = v_uid;";
+const PRE = "  if t.id is null or l.id is null or t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid\n     or l.assignment_epoch is distinct from t.assignment_epoch\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then\n    raise exception 'task_not_found' using errcode = 'P0001';\n  end if;\n\n  perform public.asset_leads_take_lock(t.estate_id);";
+const POST = "  -- AFTER the locks: the same question, on the rows as they are now.\n  if t.id is null or l.id is null or t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid\n     or l.assignment_epoch is distinct from t.assignment_epoch\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then\n    raise exception 'task_not_found' using errcode = 'P0001';\n  end if;";
+const COND = "t.assignee_id is distinct from v_uid or l.assigned_professional_id is distinct from v_uid\n     or l.assignment_epoch is distinct from t.assignment_epoch\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional'";
+const EPOCH_LINE = "\n     or l.assignment_epoch is distinct from t.assignment_epoch";
+const ASSIGN_CHECK = "  if (a.o_lead).assigned_professional_id is distinct from p_expected_assignee\n     or (a.o_lead).assignment_epoch is distinct from p_assignment then\n    raise exception 'assignment_changed' using errcode = 'P0001';\n  end if;\n";
+const CREATE_AUDIT = "  perform public.write_audit('asset_lead.task_created', 'asset_lead_tasks', v_id, (a.o_lead).estate_id,\n    jsonb_build_object('task_id', v_id, 'lead_id', p_lead_id, 'assignee_id', (a.o_lead).assigned_professional_id,\n                       'assignment', (a.o_lead).assignment_epoch));\n";
+const PROF_WHERE = "     where t.estate_id = p_estate_id\n       and t.assignee_id = v_uid\n       and l.assigned_professional_id = v_uid\n       and l.assignment_epoch = t.assignment_epoch;";
 const LIST_GATE = "  if v_role is null or v_role not in ('executor', 'professional') then";
 const SAVE_AUDIT = "jsonb_build_object('task_id', t.id, 'lead_id', t.lead_id, 'version', t.version));\n  return jsonb_build_object('version', t.version, 'result', 'saved');";
 const COMPLETE_UPDATE = "  update public.asset_lead_tasks\n     set status = 'completed', completed_by = auth.uid(), completed_at = now(), version = version + 1\n   where id = t.id\n  returning * into t;";
@@ -54,15 +59,20 @@ if (process.argv.includes('--mutants')) {
   const MUTANTS = [
     // ── the task door ──
     ['the door admits any professional of the estate (assignee-only gate weakened)', both(COND, "public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional'")],
-    ['the current-assignment re-check is removed (a former assignee keeps acting)', both(" or l.assigned_professional_id is distinct from v_uid\n", '\n')],
-    ['the task assignee is not checked (any current assignee of the lead may act)', both('t.assignee_id is distinct from v_uid or ', '')],
+    // With the assignment number in the rule, "the lead's assignee is the caller" alone is REDUNDANT (an
+    // unchanged number means an unchanged assignee), as is "the task's assignee is the caller" alone. Each
+    // was run and survived as an EQUIVALENT mutant; the mutants below remove the whole current-assignment
+    // test, which is the rule that matters.
+    ['the current-assignment re-check is removed (a former assignee keeps acting)', both(" or l.assigned_professional_id is distinct from v_uid" + EPOCH_LINE + "\n", '\n')],
+    ['the task assignee and assignment are not checked (any current assignee of the lead may act)', (s) => s.split('t.assignee_id is distinct from v_uid or ').join('').split(EPOCH_LINE).join('')],
+    ['the assignment number is ignored in the task door (an old task is hers again after assign-back)', both(EPOCH_LINE, '')],
     ['the re-check runs only BEFORE the locks, not after', R(POST, '')],
     ['the re-check runs only AFTER the locks (an outsider queues on the estate lock)', R(PRE, '  perform public.asset_leads_take_lock(t.estate_id);')],
     ['the executor may act on a task', both(COND, `(${COND}) and public.asset_lead_role(t.estate_id, v_uid) is distinct from 'executor'`)],
     ['a former assignee is told the task was reassigned', R(PRE, "  if t.assignee_id = v_uid and l.assigned_professional_id is distinct from v_uid then raise exception 'task_reassigned' using errcode = 'P0001'; end if;\n" + PRE)],
     ['a nonexistent task is told apart', R(PRE, "  if t.id is null then raise exception 'no_such_task' using errcode = 'P0001'; end if;\n" + PRE)],
     ['leads being closed is not checked for an action', R("  if not public.asset_leads_open(t.estate_id) then\n    raise exception 'leads_not_open' using errcode = 'P0001';\n  end if;\n  return t;", '  return t;')],
-    ['the professional role is not required (a revoked professional who is still the assignee may act)', both(" or l.assigned_professional_id is distinct from v_uid\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then", ' or l.assigned_professional_id is distinct from v_uid then')],
+    ['the professional role is not required (a revoked professional who is still the assignee may act)', both(EPOCH_LINE + "\n     or public.asset_lead_role(t.estate_id, v_uid) is distinct from 'professional' then", EPOCH_LINE + ' then')],
     // ── finding and completion ──
     ['the version is not checked on save', (s) => s.replace("  t := public.asset_lead_task_for_action(p_task_id);\n  if p_expected_version is distinct from t.version then\n    raise exception 'task_changed' using errcode = 'P0001';\n  end if;\n  if t.status <> 'open' then\n    raise exception 'task_wrong_state' using errcode = 'P0001';\n  end if;\n  if v_text is null then", "  t := public.asset_lead_task_for_action(p_task_id);\n  if t.status <> 'open' then\n    raise exception 'task_wrong_state' using errcode = 'P0001';\n  end if;\n  if v_text is null then")],
     ['the version is not checked on complete', (s) => s.replace("  t := public.asset_lead_task_for_action(p_task_id);\n  if p_expected_version is distinct from t.version then\n    raise exception 'task_changed' using errcode = 'P0001';\n  end if;\n  if t.status <> 'open' then\n    raise exception 'task_wrong_state' using errcode = 'P0001';\n  end if;\n  if t.finding is null then", "  t := public.asset_lead_task_for_action(p_task_id);\n  if t.status <> 'open' then\n    raise exception 'task_wrong_state' using errcode = 'P0001';\n  end if;\n  if t.finding is null then")],
@@ -76,14 +86,38 @@ if (process.argv.includes('--mutants')) {
     ['completion touches the lead row', R(COMPLETE_UPDATE, COMPLETE_UPDATE + '\n  update public.asset_leads set updated_at = now() where id = t.lead_id;')],
     ['completion is not recorded as by the caller', R('completed_by = auth.uid(), completed_at = now()', 'completed_by = t.created_by, completed_at = now()')],
     ['the finding is written to the audit log', R(SAVE_AUDIT, SAVE_AUDIT.replace("'version', t.version));", "'version', t.version, 'finding', t.finding));"))],
-    ['the instructions are written to the audit log', R("jsonb_build_object('task_id', v_id, 'lead_id', p_lead_id, 'assignee_id', (a.o_lead).assigned_professional_id));", "jsonb_build_object('task_id', v_id, 'lead_id', p_lead_id, 'assignee_id', (a.o_lead).assigned_professional_id, 'instructions', v_text));")],
+    ['the instructions are written to the audit log', R("                       'assignment', (a.o_lead).assignment_epoch));", "                       'assignment', (a.o_lead).assignment_epoch, 'instructions', v_text));")],
     ['a completion is not audited', R("perform public.write_audit('asset_lead.task_completed'", "perform public.write_audit('asset_lead.task_noted'")],
     // ── creating ──
-    ['the assigned professional may create a task', R("a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);", "a := public.asset_lead_for_action(p_lead_id, array['executor', 'assigned_professional'], array['reported', 'investigating']);")],
-    ['a task may be created on a verified lead', R("a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);", "a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating', 'verified']);")],
-    ['a task is given to its creator', R("values ((a.o_lead).estate_id, p_lead_id, (a.o_lead).assigned_professional_id, v_text, auth.uid())", "values ((a.o_lead).estate_id, p_lead_id, auth.uid(), v_text, auth.uid())")],
-    ['an unassigned lead is not refused as such', R("  if (a.o_lead).assigned_professional_id is null\n     or public.asset_lead_role((a.o_lead).estate_id, (a.o_lead).assigned_professional_id) is distinct from 'professional' then\n    raise exception 'lead_not_assigned'", "  if false then\n    raise exception 'lead_not_assigned'")],
-    ['a lead assigned to someone no longer a professional still takes tasks', R("  if (a.o_lead).assigned_professional_id is null\n     or public.asset_lead_role((a.o_lead).estate_id, (a.o_lead).assigned_professional_id) is distinct from 'professional' then", "  if (a.o_lead).assigned_professional_id is null then")],
+    ['the assigned professional may prepare and create a task', both("a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);", "a := public.asset_lead_for_action(p_lead_id, array['executor', 'assigned_professional'], array['reported', 'investigating']);")],
+    ['a task may be prepared and created on a verified lead', both("a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);", "a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating', 'verified']);")],
+    ['a task is given to its creator', R("values ((a.o_lead).estate_id, p_lead_id, (a.o_lead).assigned_professional_id, (a.o_lead).assignment_epoch, v_text, auth.uid())", "values ((a.o_lead).estate_id, p_lead_id, auth.uid(), (a.o_lead).assignment_epoch, v_text, auth.uid())")],
+    ['a task is stored under assignment 0', R("values ((a.o_lead).estate_id, p_lead_id, (a.o_lead).assigned_professional_id, (a.o_lead).assignment_epoch, v_text, auth.uid())", "values ((a.o_lead).estate_id, p_lead_id, (a.o_lead).assigned_professional_id, 0, v_text, auth.uid())")],
+    // ── assignments ──
+    ['create does not check the assignment number', R(ASSIGN_CHECK, ASSIGN_CHECK.replace("\n     or (a.o_lead).assignment_epoch is distinct from p_assignment then", ' then'))],
+    ['create does not check the expected assignee', R(ASSIGN_CHECK, ASSIGN_CHECK.replace("(a.o_lead).assigned_professional_id is distinct from p_expected_assignee\n     or ", ''))],
+    ['create does not check the assignment at all', R(ASSIGN_CHECK, '')],
+    // NOT a mutant HERE: an audit row written before the assignment check is rolled back with the whole call
+    // when `assignment_changed` is raised, so no database outcome differs ("ZERO create audit events" still
+    // holds). It was run, it survived (exit 0), and it is recorded as EQUIVALENT for this verifier. The
+    // order is pinned in source by test/leadTasks.test.ts ("create checks the assignment FIRST …"), which
+    // this mutation fails.
+    ['the assignment is checked after the text (a stale create is told about its text)', (s) => s.replace(ASSIGN_CHECK, '').replace("  if (select count(*) from public.asset_lead_tasks t where t.lead_id = p_lead_id and t.status = 'open') >= 20 then", ASSIGN_CHECK + "  if (select count(*) from public.asset_lead_tasks t where t.lead_id = p_lead_id and t.status = 'open') >= 20 then")],
+    ['the assignment number is ignored in the professional\'s list', R(PROF_WHERE, PROF_WHERE.replace("\n       and l.assignment_epoch = t.assignment_epoch;", ';'))],
+    ['the assignment number is ignored in assignee_is_current', R("'assignee_is_current', l.assigned_professional_id is not distinct from t.assignee_id\n                                    and l.assignment_epoch = t.assignment_epoch,", "'assignee_is_current', l.assigned_professional_id is not distinct from t.assignee_id,")],
+    ['the trigger does not bump when a lead changes hands between two professionals (reassign-back looks unchanged)', R('  if new.assigned_professional_id is distinct from old.assigned_professional_id then\n    new.assignment_epoch', '  if new.assigned_professional_id is distinct from old.assigned_professional_id and (old.assigned_professional_id is null or new.assigned_professional_id is null) then\n    new.assignment_epoch')],
+    ['the trigger bumps on every update of a lead', R('  if new.assigned_professional_id is distinct from old.assigned_professional_id then\n    new.assignment_epoch', '  if true then\n    new.assignment_epoch')],
+    ['the trigger lets the number be set by hand', R('  else\n    new.assignment_epoch := old.assignment_epoch;\n  end if;\n  return new;', '  end if;\n  return new;')],
+    ['the assignment trigger is not created', R('create trigger asset_leads_assignment_epoch\n  before update on public.asset_leads\n  for each row execute function public.asset_leads_assignment_epoch();', '')],
+    ['prepare reports assignment 0', R("    'assignment', (a.o_lead).assignment_epoch);", "    'assignment', 0);")],
+    ['prepare names a lead whose assignee is no longer a professional', R("  a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);\n  if (a.o_lead).assigned_professional_id is null\n     or public.asset_lead_role((a.o_lead).estate_id, (a.o_lead).assigned_professional_id) is distinct from 'professional' then\n    raise exception 'lead_not_assigned' using errcode = 'P0001';\n  end if;\n  return jsonb_build_object(", "  a := public.asset_lead_for_action(p_lead_id, array['executor'], array['reported', 'investigating']);\n  if (a.o_lead).assigned_professional_id is null then\n    raise exception 'lead_not_assigned' using errcode = 'P0001';\n  end if;\n  return jsonb_build_object(")],
+    ['prepare writes an audit row', R("  return jsonb_build_object(\n    'assignee', jsonb_build_object", "  perform public.write_audit('asset_lead.task_prepared', 'asset_leads', p_lead_id, (a.o_lead).estate_id, '{}'::jsonb);\n  return jsonb_build_object(\n    'assignee', jsonb_build_object")],
+    ['the assigned professional may prepare', R("create or replace function public.prepare_asset_lead_task(p_lead_id uuid)\n returns jsonb\n language plpgsql\n security definer\n set search_path to 'public'\nas $function$\ndeclare a record;\nbegin\n  a := public.asset_lead_for_action(p_lead_id, array['executor'],", "create or replace function public.prepare_asset_lead_task(p_lead_id uuid)\n returns jsonb\n language plpgsql\n security definer\n set search_path to 'public'\nas $function$\ndeclare a record;\nbegin\n  a := public.asset_lead_for_action(p_lead_id, array['executor', 'assigned_professional'],")],
+    // ── a completed task is immutable ──
+    ['the completed-task guard trigger is not created', R('create trigger asset_lead_tasks_completed_guard\n  before update on public.asset_lead_tasks\n  for each row execute function public.asset_lead_tasks_completed_guard();', '')],
+    ['the guard lets a completed task be reopened', R("  if old.status = 'completed' then\n    raise exception 'task_completed_immutable'", "  if old.status = 'completed' and new.status = 'completed' then\n    raise exception 'task_completed_immutable'")],
+    ['an unassigned lead is not refused as such by create', (s) => s.replace("  -- The task goes to the lead's CURRENT assigned professional, and only while they are one.\n  if (a.o_lead).assigned_professional_id is null\n     or public.asset_lead_role((a.o_lead).estate_id, (a.o_lead).assigned_professional_id) is distinct from 'professional' then\n    raise exception 'lead_not_assigned'", "  -- The task goes to the lead's CURRENT assigned professional, and only while they are one.\n  if false then\n    raise exception 'lead_not_assigned'")],
+    ['create gives a task on a lead whose assignee is no longer a professional', (s) => s.replace("  -- The task goes to the lead's CURRENT assigned professional, and only while they are one.\n  if (a.o_lead).assigned_professional_id is null\n     or public.asset_lead_role((a.o_lead).estate_id, (a.o_lead).assigned_professional_id) is distinct from 'professional' then", "  -- The task goes to the lead's CURRENT assigned professional, and only while they are one.\n  if (a.o_lead).assigned_professional_id is null then")],
     ['empty instructions are accepted', R("  if v_text is null then\n    raise exception 'instructions_required'", "  if false then\n    raise exception 'instructions_required'")],
     ['501-character instructions are accepted (truncated)', R("  if char_length(v_text) > 500 then\n    raise exception 'instructions_too_long' using errcode = 'P0001';\n  end if;", '  v_text := left(v_text, 500);')],
     ['instructions are not trimmed', R("v_text  text := nullif(btrim(coalesce(p_instructions, '')), '');", "v_text  text := nullif(coalesce(p_instructions, ''), '');")],
@@ -99,12 +133,13 @@ if (process.argv.includes('--mutants')) {
     ['the list does not check that leads are open', R("  if not public.asset_leads_open(p_estate_id) then\n    raise exception 'leads_not_open' using errcode = 'P0001';\n  end if;\n\n  if v_role = 'executor' then", "  if v_role = 'executor' then")],
     ['a professional row carries the assignee', R("             'finding', t.finding, 'finding_updated_at', t.finding_updated_at, 'completed_at', t.completed_at)\n           order by t.created_at desc, t.id), '[]'::jsonb) into v_out\n      from public.asset_lead_tasks t\n      join public.asset_leads l on l.id = t.lead_id\n     where t.estate_id = p_estate_id\n       and t.assignee_id", "             'finding', t.finding, 'finding_updated_at', t.finding_updated_at, 'completed_at', t.completed_at, 'assignee_id', t.assignee_id)\n           order by t.created_at desc, t.id), '[]'::jsonb) into v_out\n      from public.asset_lead_tasks t\n      join public.asset_leads l on l.id = t.lead_id\n     where t.estate_id = p_estate_id\n       and t.assignee_id")],
     ['an executor row names the lead\'s evidence', R("'completed_at', t.completed_at)\n           order by t.created_at desc, t.id), '[]'::jsonb) into v_out\n      from public.asset_lead_tasks t\n      join public.asset_leads l on l.id = t.lead_id\n     where t.estate_id = p_estate_id;", "'completed_at', t.completed_at, 'evidence', (select coalesce(jsonb_agg(jsonb_build_object('doc_id', e.doc_id, 'title', d.title)), '[]'::jsonb) from public.asset_lead_evidence e join public.documents d on d.id = e.doc_id where e.lead_id = t.lead_id))\n           order by t.created_at desc, t.id), '[]'::jsonb) into v_out\n      from public.asset_lead_tasks t\n      join public.asset_leads l on l.id = t.lead_id\n     where t.estate_id = p_estate_id;")],
-    ['assignee_is_current is always true', R("'assignee_is_current', l.assigned_professional_id is not distinct from t.assignee_id,", "'assignee_is_current', true,")],
+    ['assignee_is_current is always true', R("'assignee_is_current', l.assigned_professional_id is not distinct from t.assignee_id\n                                    and l.assignment_epoch = t.assignment_epoch,", "'assignee_is_current', true,")],
     ['the list is oldest first', both('order by t.created_at desc, t.id)', 'order by t.created_at, t.id)')],
     ['the list writes an audit row', R("  if v_role = 'executor' then\n    select coalesce", "  perform public.write_audit('asset_lead.tasks_listed', 'estates', p_estate_id, p_estate_id, '{}'::jsonb);\n  if v_role = 'executor' then\n    select coalesce")],
     // ── who may call ──
     ['the task door is callable by clients', R('revoke execute on function public.asset_lead_task_for_action(uuid) from public, anon, authenticated, service_role;', 'revoke execute on function public.asset_lead_task_for_action(uuid) from public, anon, service_role;')],
-    ['anon may create', R('revoke execute on function public.create_asset_lead_task(uuid, text) from public, anon, service_role;', 'revoke execute on function public.create_asset_lead_task(uuid, text) from public, service_role;')],
+    ['anon may create', R('revoke execute on function public.create_asset_lead_task(uuid, text, uuid, integer) from public, anon, service_role;', 'revoke execute on function public.create_asset_lead_task(uuid, text, uuid, integer) from public, service_role;')],
+    ['anon may prepare', R('revoke execute on function public.prepare_asset_lead_task(uuid) from public, anon, service_role;', 'revoke execute on function public.prepare_asset_lead_task(uuid) from public, service_role;')],
     ['the server connection may complete', R('revoke execute on function public.complete_asset_lead_task(uuid, integer) from public, anon, service_role;', 'revoke execute on function public.complete_asset_lead_task(uuid, integer) from public, anon;')],
     ['signed-in people are not granted the list', R('grant  execute on function public.list_asset_lead_tasks(uuid) to authenticated;', '')],
     ['clients may read the tasks table', R('revoke all on table public.asset_lead_tasks from public, anon, authenticated, service_role;', 'revoke all on table public.asset_lead_tasks from public, anon, service_role;')],
@@ -176,13 +211,19 @@ const isId = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const keys = (o) => Object.keys(o ?? {}).filter((k) => k !== 'raw').sort().join();
 const parse = (v) => { if (String(v).startsWith('refused:')) return { refused: v.slice(8) }; try { return { raw: v, ...JSON.parse(v) }; } catch { return { refused: `unparseable: ${v}` }; } };
 
-const createSql = (lead, text) => `select public.create_asset_lead_task(${lead == null ? 'null' : lit(lead)}, ${lit(text)})`;
+const createSql = (lead, text, expect = null, n = null) => `select public.create_asset_lead_task(${lead == null ? 'null' : lit(lead)}, ${lit(text)}, ${expect == null ? 'null' : lit(expect)}, ${n == null ? 'null' : n})`;
+const prepareSql = (lead) => `select public.prepare_asset_lead_task(${lead == null ? 'null' : lit(lead)})`;
 const listSql = (estate) => `select public.list_asset_lead_tasks(${estate == null ? 'null' : lit(estate)})`;
 const saveSql = (task, v, text) => `select public.save_asset_lead_task_finding(${task == null ? 'null' : lit(task)}, ${v == null ? 'null' : v}, ${lit(text)})`;
 const completeSql = (task, v) => `select public.complete_asset_lead_task(${task == null ? 'null' : lit(task)}, ${v == null ? 'null' : v})`;
 const RESPONSES = [];   // every answer a task routine gave, for the document search in (d)
 const keep = (x) => { if (x.raw) RESPONSES.push(x.raw); return x; };
-const create = (uid, lead, text) => keep(parse(as(uid, createSql(lead, text))));
+const prepare = (uid, lead) => keep(parse(as(uid, prepareSql(lead))));
+/** Create as the client does: prepare, then send back the assignee and assignment it showed. */
+const create = (uid, lead, text) => { const p = prepare(uid, lead); return keep(parse(as(uid, createSql(lead, text, p.assignee?.user_id ?? null, p.assignment ?? null)))); };
+const createAs = (uid, lead, text, expect, n) => keep(parse(as(uid, createSql(lead, text, expect, n))));
+const epoch = (lead) => Number(q(`select assignment_epoch from public.asset_leads where id = '${lead}'`));
+const createAudits = () => Number(q(`select count(*) from public.audit_logs where action = 'asset_lead.task_created'`));
 const list = (uid, estate = ESTATE) => keep(parse(as(uid, listSql(estate))));
 const save = (uid, task, v, text) => keep(parse(as(uid, saveSql(task, v, text))));
 const complete = (uid, task, v) => keep(parse(as(uid, completeSql(task, v))));
@@ -257,21 +298,26 @@ try {
   say(`bootstrap applied: ${phases.length} phases + 0064–0069, 0071, 0072, 0073 (no 0074, 0075, 0076)`);
 
   const firstRow = (sql) => { const r = run(undefined, sql); if (!r.ok) throw new Error(`runbook query failed: ${r.err}`); return (r.rows[0] ?? []).join(' | '); };
-  const OURS = "('create_asset_lead_task', 'list_asset_lead_tasks', 'save_asset_lead_task_finding', 'complete_asset_lead_task', 'asset_lead_task_for_action')";
+  const OURS = "('prepare_asset_lead_task', 'create_asset_lead_task', 'list_asset_lead_tasks', 'save_asset_lead_task_finding', 'complete_asset_lead_task', 'asset_lead_task_for_action', 'asset_leads_assignment_epoch', 'asset_lead_tasks_completed_guard')";
   const fingerprint = () => q(`select md5(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text, '-'), ',' order by p.oid::regprocedure::text)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname not in ${OURS}`);
-  const tablesFp = () => q(`select md5(coalesce(string_agg(c.oid::regclass::text || c.relkind::text || coalesce(c.relacl::text, '-') || c.relrowsecurity::text, ',' order by c.oid::regclass::text), '')) || ':' || (select count(*) from pg_policies) || ':' || (select count(*) from pg_trigger where not tgisinternal) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname not like 'asset_lead_tasks%'`);
+  const tablesFp = () => q(`select md5(coalesce(string_agg(c.oid::regclass::text || c.relkind::text || coalesce(c.relacl::text, '-') || c.relrowsecurity::text, ',' order by c.oid::regclass::text), '')) || ':' || (select count(*) from pg_policies) || ':' || (select count(*) from pg_trigger where not tgisinternal and tgname not in ('asset_leads_assignment_epoch', 'asset_lead_tasks_completed_guard')) || ':' || (select md5(string_agg(column_name || data_type || coalesce(column_default, '') || is_nullable, ',' order by table_name, ordinal_position)) from information_schema.columns where table_schema = 'public' and not (table_name = 'asset_leads' and column_name = 'assignment_epoch') and table_name <> 'asset_lead_tasks') from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname not like 'asset_lead_tasks%'`);
 
   // ══ P · applying 0077 ══
-  say('\n── P · 0077 applies after 0073, adds one table and five routines, and changes nothing else ──');
+  say('\n── P · 0077 applies after 0073: one table, one column and two triggers, eight routines — nothing else ──');
   check(firstRow(runbookSql('preflight-0077')) === '0 | 0 | read committed', `the runbook preflight, before applying: ${firstRow(runbookSql('preflight-0077'))}`);
   check(/does not exist/.test(run(JORDAN, listSql(ESTATE)).err), 'before 0077 the list does not exist');
+  // A lead that exists BEFORE 0077 (inserted directly; it is only there to receive the new column's default).
+  const PRE_LEAD = q(`insert into public.asset_leads (estate_id, submitted_by, submitter_role, summary, status) values ('${ESTATE}', '${RILEY}', 'beneficiary', 'Existing before 0077', 'reported') returning id`);
+  const preLeadRow = q(`select md5(row(id, estate_id, submitted_by, summary, status, assigned_professional_id)::text) from public.asset_leads where id = '${PRE_LEAD}'`);
   const fpBefore = fingerprint(), tfpBefore = tablesFp();
   const sql0077 = readFileSync(M0077, 'utf8');
   must(exec(['-1'], sql0077), '0077 as one transaction');
   must(exec(['-1'], sql0077), '0077 a second time');
-  const POST_EXPECTED = '1 | 1 | 0 | 0 | 5 | 4 | 0 | 0 | 1 | 0';
+  const POST_EXPECTED = '1 | 1 | 0 | 0 | 1 | 2 | 0 | 8 | 5 | 0 | 0 | 3 | 0';
   check(firstRow(runbookSql('postcheck-0077')) === POST_EXPECTED, `the runbook postcheck answers as documented: ${firstRow(runbookSql('postcheck-0077'))}`);
-  check(firstRow(runbookSql('preflight-0077')) === '0 | 6 | read committed', 'the preflight now reports 0077 as applied (five routines, one table)');
+  check(firstRow(runbookSql('preflight-0077')) === '0 | 12 | read committed', 'the preflight now reports 0077 as applied (eight routines, the table, the column, two triggers)');
+  check(epoch(PRE_LEAD) === 0 && q(`select md5(row(id, estate_id, submitted_by, summary, status, assigned_professional_id)::text) from public.asset_leads where id = '${PRE_LEAD}'`) === preLeadRow, 'a lead that existed before 0077 is at assignment 0, otherwise unchanged');
+  must(psql(`delete from public.asset_leads where id = '${PRE_LEAD}';`), 'remove the pre-existing lead');
   check(fingerprint() === fpBefore, 'every other routine — every 0073 routine included — is byte-identical, privileges included');
   check(tablesFp() === tfpBefore, 'every other table, privilege, RLS setting, policy and trigger is unchanged');
 
@@ -279,9 +325,18 @@ try {
   // ══ setup through 0073's real routines ══
   say('\n── setup: leads through 0073\'s routines ──');
   const L1 = real(RILEY, `select public.submit_asset_lead('${ESTATE}', 'Dana mentioned an account at a credit union', 'Harbor Credit Union')`, 'Riley reports L1');
+  const e0 = epoch(L1);
   real(JORDAN, `select public.start_asset_lead_investigation('${L1}')`, 'investigate L1');
+  const eInv = epoch(L1);
   real(JORDAN, `select public.attach_asset_lead_evidence('${L1}', '${DOC_J}')`, 'attach DOC_J to L1');
+  const eAtt = epoch(L1);
   check(real(JORDAN, `select public.assign_asset_lead('${L1}', '${AVERY}')`, 'assign Avery') === 'assigned', 'Jordan assigns Avery to L1 (0073\'s routine)');
+  const eAsg = epoch(L1);
+  real(JORDAN, `select public.assign_asset_lead('${L1}', '${AVERY}')`, 'assign Avery again');
+  const eSame = epoch(L1);
+  const setByHand = run(undefined, `update public.asset_leads set assignment_epoch = 99, summary = summary where id = '${L1}'`);
+  say(`     measured 5 (trigger): new lead ${e0} · after investigation ${eInv} · after evidence ${eAtt} · after assign ${eAsg} · same person again ${eSame} · set by hand to 99 → ${epoch(L1)}`);
+  check(e0 === 0 && eInv === 0 && eAtt === 0 && eAsg === 1 && eSame === 1 && setByHand.ok && epoch(L1) === 1, '5 · the assignment number: 0 for a new lead; NOT bumped by a status change, by attaching evidence, or by assigning the same person again; bumped by assigning; and cannot be set by hand');
   const L2 = real(JORDAN, `select public.submit_asset_lead('${ESTATE}', 'An old brokerage statement')`, 'L2');
   real(JORDAN, `select public.start_asset_lead_investigation('${L2}')`, 'investigate L2');
   real(JORDAN, `select public.attach_asset_lead_evidence('${L2}', '${DOC_J2}')`, 'attach DOC_J2');
@@ -302,11 +357,35 @@ try {
   // ══ a · the journey ══
   say('\n── a · Jordan creates a task; Avery records a finding and completes it; Jordan reads it back ──');
   const INSTR = 'Review the credit union statement and summarize the next step.';
-  const c1 = create(JORDAN, L1, `   ${INSTR}   `);
+  // ══ 1 · a create aimed at a hand-off that no longer exists writes nothing ══
+  say('\n── 1 · stale creation ──');
+  const p1 = prepare(JORDAN, L1);
+  say(`     measured 1 (prepare): ${redact(p1.raw)}`);
+  check(keys(p1) === 'assignee,assignment' && keys(p1.assignee) === 'name,user_id' && p1.assignee.user_id === AVERY && p1.assignee.name === 'Avery Accountant' && p1.assignment === 1, '1 · Jordan prepares: { assignee: {Avery, "Avery Accountant"}, assignment: 1 }');
+  const ca0 = createAudits(), audit0 = audits();
+  real(JORDAN, `select public.assign_asset_lead('${L1}', '${BLAKE}')`, 'reassign to Blake');
+  const stale1 = createAs(JORDAN, L1, INSTR, AVERY, 1);
+  say(`     measured 1 (Avery, 1 after reassignment to Blake): ${stale1.refused} · tasks ${q(`select count(*) from public.asset_lead_tasks`)} · create audits ${createAudits() - ca0}`);
+  check(stale1.refused === 'assignment_changed' && q(`select count(*) from public.asset_lead_tasks`) === '0' && createAudits() === ca0 && Number(audits()) === Number(audit0) + 1,
+    '1 · Jordan reassigns to Blake, then creates with {Avery, 1} → assignment_changed; zero tasks exist; ZERO create audit events (the only new audit row is the reassignment)');
+  check(list(AVERY).tasks?.length === 0 && list(BLAKE).tasks?.length === 0, '1 · Avery\'s and Blake\'s lists are empty');
+  real(JORDAN, `select public.assign_asset_lead('${L1}', '${AVERY}')`, 'assign Avery');
+  const p1b = prepare(JORDAN, L1);
+  real(JORDAN, `select public.assign_asset_lead('${L1}', '${BLAKE}')`, 'to Blake');
+  real(JORDAN, `select public.assign_asset_lead('${L1}', '${AVERY}')`, 'and back to Avery');
+  const ca1 = createAudits();
+  const stale2 = createAs(JORDAN, L1, INSTR, AVERY, p1b.assignment);
+  say(`     measured 1 (A→B→A between prepare and create): prepared {Avery, ${p1b.assignment}}, lead now {Avery, ${epoch(L1)}} → ${stale2.refused}`);
+  check(p1b.assignee?.user_id === AVERY && p1b.assignment === 3 && epoch(L1) === 5 && stale2.refused === 'assignment_changed' && q(`select count(*) from public.asset_lead_tasks`) === '0' && createAudits() === ca1,
+    '1 · A→B→A between prepare and create: prepared {Avery, 3}, the lead is Avery again at 5 → assignment_changed; nothing created, no create audit');
+  check(createAs(JORDAN, L1, '   ', AVERY, 3).refused === 'assignment_changed' && createAs(JORDAN, L1, INSTR, BLAKE, 5).refused === 'assignment_changed', '1 · the assignment is checked before the text (a stale create with empty text is still assignment_changed), and a wrong person at the right number is refused too');
+  const p1c = prepare(JORDAN, L1);
+  check(p1c.assignee?.user_id === AVERY && p1c.assignment === 5, '1 · a fresh prepare → {Avery, 5}');
+  const c1 = createAs(JORDAN, L1, `   ${INSTR}   `, p1c.assignee.user_id, p1c.assignment);
   say(`     measured a (create): ${redact(c1.raw)}`);
   check(!c1.refused && keys(c1) === 'id,result' && c1.result === 'created' && isId(c1.id), `a · create → { id, result: "created" } (${c1.refused ?? c1.result})`);
   const T1 = c1.id;
-  check(q(`select assignee_id from public.asset_lead_tasks where id = '${T1}'`) === AVERY && q(`select instructions from public.asset_lead_tasks where id = '${T1}'`) === INSTR, 'a · the assignee IS the lead\'s assigned professional (Avery); instructions are trimmed');
+  check(q(`select assignee_id || ':' || assignment_epoch from public.asset_lead_tasks where id = '${T1}'`) === `${AVERY}:5` && q(`select instructions from public.asset_lead_tasks where id = '${T1}'`) === INSTR, 'a · …and the create succeeds for that person under that assignment (Avery, 5); instructions are trimmed');
   const la = list(AVERY);
   say(`     measured a (Avery's list): ${redact(la.raw)}`);
   const ta = taskOf(la, T1);
@@ -324,11 +403,27 @@ try {
   check(lj.viewer === 'executor' && keys(tj) === EXEC_KEYS && keys(tj.assignee) === 'name,user_id' && keys(tj.completed_by) === 'name,user_id', 'a · Jordan\'s row has EXACTLY the executor keys');
   check(tj.status === 'completed' && tj.finding === FINDING && tj.completed_by.user_id === AVERY && tj.completed_by.name === 'Avery Accountant' && tj.completed_at === k1.completed_at && tj.assignee.name === 'Avery Accountant' && tj.assignee_is_current === true && tj.version === 3 && !!tj.finding_updated_at,
     'a · Jordan reads: status completed, the finding (trimmed), completed_by {Avery, "Avery Accountant"}, completed_at, assignee_is_current true, version 3');
-  for (const [action, re] of [['asset_lead.task_created', /^(assignee_id|lead_id|task_id)$/], ['asset_lead.task_finding_saved', /^(lead_id|task_id|version)$/], ['asset_lead.task_completed', /^(lead_id|task_id|version)$/]]) {
+  for (const [action, re] of [['asset_lead.task_created', /^(assignee_id|assignment|lead_id|task_id)$/], ['asset_lead.task_finding_saved', /^(lead_id|task_id|version)$/], ['asset_lead.task_completed', /^(lead_id|task_id|version)$/]]) {
     const m = lastMeta(action);
-    check(!!m && Object.keys(JSON.parse(m)).every((k) => re.test(k)) && !/FND-77|credit union|Review the/i.test(m), `a · audit ${action}: ids (and a version) only — no instructions, no finding`);
+    check(!!m && Object.keys(JSON.parse(m)).every((k) => re.test(k)) && !/FND-77|credit union|Review the/i.test(m), `a · audit ${action}: ids (and a version or assignment number) only — no instructions, no finding`);
   }
   check(q(`select finding from public.asset_lead_tasks where id = '${T1}'`) === FINDING, '…positive control: the finding IS stored, so its absence from the audit means something');
+
+  // ══ 3 · a completed task is immutable ══
+  say('\n── 3 · a completed task is immutable ──');
+  const done1 = taskRow(T1);
+  const w1 = save(AVERY, T1, 3, 'rewrite'), w2 = complete(AVERY, T1, 3);
+  const direct = [`update public.asset_lead_tasks set finding = 'edited directly' where id = '${T1}'`, `update public.asset_lead_tasks set status = 'open', completed_at = null, completed_by = null where id = '${T1}'`, `update public.asset_lead_tasks set version = version + 1 where id = '${T1}'`].map((sql) => run(undefined, sql));
+  say(`     measured 3: save ${w1.refused} · complete ${w2.refused} · direct UPDATE as the table owner: ${direct.map((r) => r.ok ? 'ACCEPTED' : r.err).join(' · ')}`);
+  check(w1.refused === 'task_wrong_state' && w2.refused === 'task_wrong_state', '3 · after completion, save and complete → task_wrong_state');
+  check(direct.every((r) => !r.ok && /task_completed_immutable/.test(r.err)) && taskRow(T1) === done1 && q(`select finding from public.asset_lead_tasks where id = '${T1}'`) === FINDING, '3 · a DIRECT update of the finding, the status (reopen) or anything else on the completed row, as the table owner, is rejected by the guard; the row is byte-identical');
+  check(run(undefined, `update public.asset_lead_tasks set instructions = instructions where status = 'open'`).ok, '3 · (positive control: the guard does not block an update of an OPEN task)');
+
+  // ══ 4 · the reporter never sees a finding ══
+  say('\n── 4 · the reporter ──');
+  const riley = as(RILEY, `select public.list_asset_leads('${ESTATE}')`), jordanTasks = list(JORDAN).raw;
+  check(riley.includes(L1) && jordanTasks.includes('FND-77'), '4 · POSITIVE CONTROLS: Riley\'s list_asset_leads DOES contain her lead, and the executor\'s task list DOES contain the finding text');
+  check(!riley.includes('FND-77') && !riley.includes(T1) && !/"(finding|task|tasks|instructions)"/.test(riley) && /42501: not_estate_participant/.test(firstLine(fullError(RILEY, listSql(ESTATE)))), '4 · Riley (the reporter) gets 42501 on the task list, and her list_asset_leads carries no finding, no task id and no task key');
 
   // ══ e · the executor, validation, versions ══
   say('\n── e · the executor cannot act on Avery\'s task; validation; versions ──');
@@ -338,7 +433,7 @@ try {
   const tRow2 = taskRow(T2);
   check(fullError(JORDAN, saveSql(T2, 1, 'by the executor')) === refSave && fullError(JORDAN, completeSql(T2, 1)) === refComplete && fullError(JORDAN, completeSql(T1, 3)) === refComplete && taskRow(T2) === tRow2,
     'e · Jordan (the executor) saving or completing Avery\'s task → byte-identical to a nonexistent task; nothing changes');
-  check(create(JORDAN, L3, 'Anything').refused === 'lead_not_assigned', 'e · create on a lead with no assigned professional → lead_not_assigned');
+  check(prepare(JORDAN, L3).refused === 'lead_not_assigned' && createAs(JORDAN, L3, 'Anything', null, 0).refused === 'lead_not_assigned', 'e · on a lead with no assigned professional: prepare → lead_not_assigned, and create (expecting nobody) → lead_not_assigned');
   check(create(JORDAN, L1, '   ').refused === 'instructions_required' && create(JORDAN, L1, 'x'.repeat(501)).refused === 'instructions_too_long' && create(JORDAN, L1, `  ${'x'.repeat(500)}  `).result === 'created', 'e · instructions: blank → instructions_required; 501 → instructions_too_long; 500 inside spaces → created');
   check(complete(AVERY, T2, 1).refused === 'finding_required', 'e · completing without a saved finding → finding_required');
   check(save(AVERY, T2, 1, '   ').refused === 'finding_required' && save(AVERY, T2, 1, 'y'.repeat(2001)).refused === 'finding_too_long' && taskRow(T2) === tRow2, 'e · finding: blank → finding_required; 2001 → finding_too_long; nothing changes');
@@ -348,14 +443,16 @@ try {
     'e · stale version 1, a future 3 and null → task_changed on save and complete; the task row and the audit log are unchanged');
   check(save(AVERY, T1, 3, 'after completion').refused === 'task_wrong_state' && complete(AVERY, T1, 3).refused === 'task_wrong_state', 'e · the completed task at its current version: save and complete → task_wrong_state');
   // create's other refusals are 0073's own door, unchanged
+  check([[AVERY, 'not_permitted'], [RILEY, 'not_permitted'], [STRANGER, 'lead_not_found'], [OWNER, 'lead_not_found']].every(([u, w]) => new RegExp(w).test(firstLine(fullError(u, prepareSql(L1))))), 'e · prepare gives anyone but the executor exactly 0073\'s door answers too');
   const doorAvery = firstLine(fullError(AVERY, createSql(L1, 'x'))), doorRiley = firstLine(fullError(RILEY, createSql(L1, 'x'))), doorStranger = firstLine(fullError(STRANGER, createSql(L1, 'x')));
   check(doorAvery === firstLine(fullError(AVERY, `select public.dismiss_asset_lead('${L1}')`)) && /42501: not_permitted/.test(doorAvery) && doorRiley === firstLine(fullError(RILEY, `select public.dismiss_asset_lead('${L1}')`)) && doorStranger === firstLine(fullError(STRANGER, `select public.dismiss_asset_lead('${L1}')`)) && /lead_not_found/.test(doorStranger)
      && [OWNER, TRUSTEE, OTHER_EXEC].every((u) => firstLine(fullError(u, createSql(L1, 'x'))) === doorStranger) && firstLine(fullError(JORDAN, createSql(NO_TASK, 'x'))) === doorStranger,
     `e · create by anyone but the executor gives exactly what 0073's door gives for the same lead (assigned professional and reporter: ${doorAvery.replace(/^ERROR:\s+/, '')}; owner, trustee, stranger, other executor, no lead: ${doorStranger.replace(/^ERROR:\s+/, '')})`);
   const L2c = as(JORDAN, createSql(L2, 'On a verified lead'));
-  check(/lead_wrong_state/.test(L2c), 'e · a task cannot be created on a verified lead (0073\'s lead_wrong_state)');
+  check(/lead_wrong_state/.test(L2c) && prepare(JORDAN, L2).refused === 'lead_wrong_state', 'e · a task cannot be prepared or created on a verified lead (0073\'s lead_wrong_state)');
   // the open-task limit, on a separate lead
-  for (let i = 0; i < 20; i++) real(JORDAN, createSql(L4, `Limit task ${i + 1}`), 'limit task');
+  const p4 = prepare(JORDAN, L4);
+  for (let i = 0; i < 20; i++) real(JORDAN, createSql(L4, `Limit task ${i + 1}`, p4.assignee.user_id, p4.assignment), 'limit task');
   check(create(JORDAN, L4, 'The 21st').refused === 'too_many_tasks', 'e · a lead with 20 open tasks → too_many_tasks');
   const oneOf = q(`select id from public.asset_lead_tasks where lead_id = '${L4}' order by created_at, id limit 1`);
   must(psql(`update public.asset_lead_tasks set status = 'completed', completed_by = '${AVERY}', completed_at = now(), finding = 'done', version = version + 1 where id = '${oneOf}';`), 'complete one limit task');
@@ -373,10 +470,10 @@ try {
   check(fullError(JORDAN, listSql(null)) === refList && taskRow(T2) === tRow2c, 'c · a null estate is the same refusal; none of those calls changed the task');
   const lb0 = list(BLAKE);
   check(lb0.viewer === 'professional' && lb0.tasks.length === 0 && fullError(BLAKE, saveSql(T2, 2, 'x')) === refSave, 'c · Blake (a professional, not assigned): an empty list, and task_not_found on Avery\'s task');
-  const noSession = [listSql(ESTATE), saveSql(T2, 2, 'x'), completeSql(T2, 2), createSql(L1, 'x')].map((sql) => fullError(null, sql));
-  check(noSession.every((e) => /42501: auth_required/.test(firstLine(e))), 'no session: 42501 auth_required on all four');
+  const noSession = [listSql(ESTATE), saveSql(T2, 2, 'x'), completeSql(T2, 2), createSql(L1, 'x'), prepareSql(L1)].map((sql) => fullError(null, sql));
+  check(noSession.every((e) => /42501: auth_required/.test(firstLine(e))), 'no session: 42501 auth_required on all five');
   for (const [role, uid] of [['anon', null], ['service_role', null], ['service_role', AVERY]]) {
-    check([listSql(ESTATE), saveSql(T2, 2, 'x'), completeSql(T2, 2), createSql(L1, 'x')].every((sql) => /42501: permission denied for function/.test(fullError(uid, sql, role))), `${role}${uid ? ' naming a person' : ''} cannot execute any of the four`);
+    check([listSql(ESTATE), saveSql(T2, 2, 'x'), completeSql(T2, 2), createSql(L1, 'x'), prepareSql(L1)].every((sql) => /42501: permission denied for function/.test(fullError(uid, sql, role))), `${role}${uid ? ' naming a person' : ''} cannot execute any of the five`);
   }
   check(/permission denied for function asset_lead_task_for_action/.test(fullError(AVERY, `select public.asset_lead_task_for_action('${T2}')`)) && /permission denied/.test(run(AVERY, 'select count(*) from public.asset_lead_tasks').err), 'nobody can call the internal door or read the table directly');
   must(psql(`delete from public.estate_lifecycle where estate_id = '${ESTATE}'; insert into public.estate_lifecycle (estate_id, state) values ('${ESTATE}', 'active');`), 'un-release');
@@ -397,13 +494,13 @@ try {
   must(psql(`update public.estate_memberships set status = 'revoked' where estate_id = '${ESTATE}' and user_id = '${AVERY}';`), 'revoke Avery\'s membership');
   check(fullError(AVERY, saveSql(T2, 2, 'after membership ended')) === refSave && fullError(AVERY, completeSql(T2, 2)) === refComplete && fullError(AVERY, listSql(ESTATE)) === refList && taskRow(T2) === tRowM,
     'c · Avery\'s membership revoked while still the lead\'s and the task\'s assignee: save and complete → task_not_found, the list → not_estate_participant, nothing changes');
-  check(create(JORDAN, L1, 'For a former professional').refused === 'lead_not_assigned', 'c · and the executor cannot give a new task on a lead whose assignee is no longer a professional (lead_not_assigned)');
+  check(prepare(JORDAN, L1).refused === 'lead_not_assigned' && createAs(JORDAN, L1, 'For a former professional', AVERY, epoch(L1)).refused === 'lead_not_assigned', 'c · and the executor cannot prepare or give a new task on a lead whose assignee is no longer a professional (lead_not_assigned)');
   must(psql(`update public.estate_memberships set status = 'approved' where estate_id = '${ESTATE}' and user_id = '${AVERY}';`), 'restore Avery\'s membership');
   check(taskOf(list(AVERY), T2)?.version === 2, 'c · restored: Avery sees T2 again (positive control for the two refusals above)');
-  // Lists are pure reads and newest first.
-  const auditsL = audits();
-  const lj3 = list(JORDAN), la3 = list(AVERY);
-  check(audits() === auditsL, 'the list writes no audit row (executor and professional)');
+  // Lists and prepare are pure reads; lists are newest first.
+  const auditsL = audits(), leadsL = q(`select md5(string_agg(l::text, ',' order by l.id)) from public.asset_leads l`);
+  const lj3 = list(JORDAN), la3 = list(AVERY); prepare(JORDAN, L1); prepare(JORDAN, L1);
+  check(audits() === auditsL && q(`select md5(string_agg(l::text, ',' order by l.id)) from public.asset_leads l`) === leadsL, 'the list and prepare write no audit row and change no lead');
   const dbOrder = q(`select string_agg(id::text, ',' order by created_at desc, id) from public.asset_lead_tasks where estate_id = '${ESTATE}'`);
   check(lj3.tasks.length >= 3 && q(`select count(distinct created_at) from public.asset_lead_tasks where estate_id = '${ESTATE}'`) === String(lj3.tasks.length) && lj3.tasks.map((t) => t.id).join() === dbOrder && lj3.tasks[lj3.tasks.length - 1].id === T1 && la3.tasks.map((t) => t.id).join() === lj3.tasks.filter((t) => t.status !== undefined && la3.tasks.some((x) => x.id === t.id)).map((t) => t.id).join(),
     `the list is newest first (${lj3.tasks.length} tasks with distinct creation times; the first task created is last), for the executor and the professional alike`);
@@ -442,49 +539,61 @@ try {
   check(RESPONSES.length >= 10 && ESTATE_DOCS.every((d) => !all.includes(d) && !all.includes(TITLE[d])), `d · none of the ${RESPONSES.length} responses the task routines gave contains any estate document id or title`);
   check(!/"(doc_id|title|evidence|asset_id|asset|recovery|draft|document)"/.test(all), 'd · and none carries a document, evidence, asset, recovery or draft key');
 
-  // ══ b · reassignment ══
-  say('\n── b · reassignment while Avery\'s screen is open ──');
-  const held = taskOf(list(AVERY), T2);   // what Avery's screen holds
-  check(held?.version === 2 && held.status === 'open', 'b · Avery\'s screen holds T2 at version 2');
-  check(real(JORDAN, `select public.assign_asset_lead('${L1}', '${BLAKE}')`, 'reassign to Blake') === 'assigned', 'b · Jordan reassigns L1 to Blake (0073\'s assign routine)');
+  // ══ b / 2 · Avery → Blake → Avery ══
+  say('\n── 2 · Avery → Blake → Avery: a new assignment, not the old one restored ──');
+  const held = taskOf(list(AVERY), T2);   // what Avery's screen holds: an open task with a saved finding
+  const eHeld = epoch(L1);
+  check(held?.version === 2 && held.status === 'open' && !!held.finding, `2 · Avery's screen holds T2: open, a saved finding, version 2, under assignment ${eHeld}`);
+  check(real(JORDAN, `select public.assign_asset_lead('${L1}', '${BLAKE}')`, 'reassign to Blake') === 'assigned', '2 · Jordan reassigns L1 to Blake (0073\'s assign routine)');
   const tRowB = taskRow(T2), auditsB = audits();
   const bSave = fullError(AVERY, saveSql(T2, 2, 'still mine?')), bComplete = fullError(AVERY, completeSql(T2, 2));
-  say(`     measured b (Avery after reassignment): save ${firstLine(bSave)} · complete ${firstLine(bComplete)}`);
-  check(bSave === refSave && bComplete === refComplete && taskRow(T2) === tRowB && audits() === auditsB, 'b · Avery\'s next save (correct version) and complete → task_not_found, byte-identical to a nonexistent task; nothing written');
-  const la2 = list(AVERY), lb2 = list(BLAKE), lj2 = list(JORDAN);
-  say(`     measured b (lists): Avery ${la2.tasks?.length} tasks · Blake ${lb2.tasks?.length} tasks · Jordan sees T2 assignee_is_current ${taskOf(lj2, T2)?.assignee_is_current}`);
-  check(la2.viewer === 'professional' && la2.tasks.length === 0, 'b · Avery\'s list no longer contains any of L1\'s tasks');
-  check(lb2.tasks.length === 0 && !lb2.raw.includes(T2) && fullError(BLAKE, saveSql(T2, 2, 'x')) === refSave, 'b · Blake (the new assignee) does NOT see Avery\'s tasks and cannot act on them (fail-closed default)');
-  check(taskOf(lj2, T2)?.assignee_is_current === false && taskOf(lj2, T2).assignee.name === 'Avery Accountant' && taskOf(lj2, T1)?.assignee_is_current === false, 'b · Jordan still sees them, assignee Avery, assignee_is_current false');
-  // the race: reassignment commits while Avery's save waits on the lock
-  real(JORDAN, `select public.assign_asset_lead('${L1}', '${AVERY}')`, 'assign back to Avery');
-  check(taskOf(list(AVERY), T2)?.version === 2, 'b · (with L1 assigned back to Avery, T2 is hers again — the precondition for the race)');
-  const tRowR = taskRow(T2), auditsR = audits();
+  check(bSave === refSave && bComplete === refComplete && taskRow(T2) === tRowB && audits() === auditsB, '2 · while Blake holds the lead: Avery\'s save and complete (correct version) → task_not_found, byte-identical to a nonexistent task; nothing written');
+  const lb2 = list(BLAKE);
+  check(lb2.tasks.length === 0 && !lb2.raw.includes(T2) && fullError(BLAKE, saveSql(T2, 2, 'x')) === refSave, '2 · Blake (the new assignee) does not inherit Avery\'s tasks or findings, and cannot act on them (decision 1)');
+  real(JORDAN, `select public.assign_asset_lead('${L1}', '${AVERY}')`, 'and back to Avery');
+  const eBack = epoch(L1);
+  const aSave = fullError(AVERY, saveSql(T2, 2, 'mine again?')), aComplete = fullError(AVERY, completeSql(T2, 2));
+  const la2 = list(AVERY), lj2 = list(JORDAN);
+  say(`     measured 2 (assigned back to Avery, assignment ${eHeld} → ${eBack}): Avery's list ${la2.tasks?.length} tasks · save ${firstLine(aSave)} · complete ${firstLine(aComplete)} · Jordan sees T2 current=${taskOf(lj2, T2)?.assignee_is_current}, finding kept=${taskOf(lj2, T2)?.finding === held.finding}`);
+  check(eBack === eHeld + 2 && la2.viewer === 'professional' && la2.tasks.length === 0 && !la2.raw.includes(T2), `2 · ★ assigned back to Avery (assignment ${eHeld} → ${eBack}): her list does NOT contain T2 (decision 2)`);
+  check(aSave === refSave && aComplete === refComplete && taskRow(T2) === tRowB, '2 · ★ her save and complete on T2 with its correct version → task_not_found, byte-identical to a nonexistent task; nothing written');
+  check(taskOf(lj2, T2)?.assignee_is_current === false && taskOf(lj2, T2).assignee.name === 'Avery Accountant' && taskOf(lj2, T2).finding === held.finding && taskOf(lj2, T1)?.assignee_is_current === false && taskOf(lj2, T1).status === 'completed',
+    '2 · Jordan still sees T2 with its finding, assignee Avery, assignee_is_current false — the history is kept');
+  const p2 = prepare(JORDAN, L1);
+  const T6 = createAs(JORDAN, L1, 'Under the renewed assignment: ask for the closing letter.', p2.assignee?.user_id, p2.assignment).id;
+  const la6 = list(AVERY);
+  check(p2.assignee?.user_id === AVERY && p2.assignment === eBack && la6.tasks.map((t) => t.id).join() === T6 && save(AVERY, T6, 1, 'Asked; letter requested.').version === 2, '2 · Jordan prepares and creates a fresh task for the renewed assignment → Avery sees ONLY the new task, and can save it');
+  // The race: Avery's save waits on the lock while the lead goes to Blake and back to Avery in one transaction.
+  const tRowR = taskRow(T6), auditsR = audits();
   const J = await new Session().init(JORDAN), A = await new Session().init(AVERY);
-  await J.run('begin'); const ja = await J.run(`select public.assign_asset_lead('${L1}', '${BLAKE}')`);
-  let doneA = false; const pa = A.start(saveSql(T2, 2, 'saved during reassignment')).then((v) => { doneA = true; return v; });
+  await J.run('begin'); const ja = await J.run(`select public.assign_asset_lead('${L1}', '${BLAKE}')`); const jb = await J.run(`select public.assign_asset_lead('${L1}', '${AVERY}')`);
+  let doneA = false; const pa = A.start(saveSql(T6, 2, 'saved during reassign-back')).then((v) => { doneA = true; return v; });
   await sleep(1500); const waited = !doneA;
   await J.run('commit'); const ra = await pa; J.end(); A.end();
-  say(`     measured b (race): Jordan ${ja} · Avery's save waited ${waited} · then ${redact(ra)}`);
-  check(ja === 'assigned' && waited && /task_not_found/.test(ra) && taskRow(T2) === tRowR && Number(audits()) === Number(auditsR) + 1,
-    'b · RACE: Avery\'s save passes the first check, WAITS on the lock while the reassignment commits, then gets task_not_found — the task is unchanged and the only new audit row is the assignment');
-  check(q(`select finding from public.asset_lead_tasks where id = '${T2}'`) !== 'saved during reassignment', 'b · nothing Avery sent was written');
+  say(`     measured 2 (race): Jordan ${ja} then ${jb} in one transaction · Avery's save waited ${waited} · then ${redact(ra)}`);
+  check(ja === 'assigned' && jb === 'assigned' && waited && /task_not_found/.test(ra) && taskRow(T6) === tRowR && Number(audits()) === Number(auditsR) + 2,
+    '2 · RACE: Avery\'s save passes the first check and WAITS on the lock while Jordan reassigns to Blake and back to Avery; once that commits the save is refused (task_not_found) — the task is unchanged and the only new audit rows are the two assignments');
+  const p3 = prepare(JORDAN, L1);
+  const T7 = createAs(JORDAN, L1, 'Fresh task after the hand-back.', p3.assignee?.user_id, p3.assignment).id;
+  const la7 = list(AVERY);
+  check(la7.tasks.map((t) => t.id).join() === T7 && save(AVERY, T7, 1, 'Done.').version === 2 && complete(AVERY, T7, 2).result === 'completed', '2 · a fresh task for that assignment is the only one Avery sees, and she can save and complete it');
 
   } catch (e) { check(false, `verification threw: ${e.message.slice(0, 300)}`); }
 
   // ══ the runbook's own SQL ══
   say('\n── the runbook: rollback, and applying again ──');
   must(psql(runbookSql('rollback-0077')), 'runbook rollback');
-  check(firstRow(runbookSql('preflight-0077')) === '0 | 0 | read committed' && fingerprint() === fpBefore && tablesFp() === tfpBefore, 'rollback removes the five routines and the table and leaves every 0073 object and everything else exactly as before');
+  check(firstRow(runbookSql('preflight-0077')) === '0 | 0 | read committed' && fingerprint() === fpBefore && tablesFp() === tfpBefore && q(`select count(*) from information_schema.columns where table_name = 'asset_leads' and column_name = 'assignment_epoch'`) === '0', 'rollback removes the eight routines, the table, both triggers and the column, and leaves every 0073 object and everything else exactly as before');
   must(exec(['-1'], sql0077), '0077 applied again after the rollback');
   check(firstRow(runbookSql('postcheck-0077')) === POST_EXPECTED, 'applying again restores the documented state');
   must(psql(runbookSql('rollback-0077') + `\nalter default privileges in schema public revoke execute on functions from authenticated; alter default privileges revoke execute on functions from public;`), 'default privileges withdrawn');
   must(exec(['-1'], sql0077), '0077 applied with no default grants');
   const L1now = q(`select id from public.asset_leads where summary = 'Dana mentioned an account at a credit union'`);
   real(JORDAN, `select public.assign_asset_lead('${L1now}', '${AVERY}')`, 'assign Avery');
-  const tNew = parse(as(JORDAN, createSql(L1now, 'After re-apply')));
-  check(firstRow(runbookSql('postcheck-0077')) === POST_EXPECTED && tNew.result === 'created' && parse(as(AVERY, listSql(ESTATE))).tasks?.length === 1 && parse(as(AVERY, saveSql(tNew.id, 1, 'ok'))).version === 2 && parse(as(AVERY, completeSql(tNew.id, 2))).result === 'completed',
-    'applied on a database that grants new functions to nobody, all four routines are still callable — the grants are the migration\'s own');
+  const pNew = parse(as(JORDAN, prepareSql(L1now)));
+  const tNew = parse(as(JORDAN, createSql(L1now, 'After re-apply', pNew.assignee?.user_id, pNew.assignment)));
+  check(firstRow(runbookSql('postcheck-0077')) === POST_EXPECTED && pNew.assignment === 0 && tNew.result === 'created' && parse(as(AVERY, listSql(ESTATE))).tasks?.length === 1 && parse(as(AVERY, saveSql(tNew.id, 1, 'ok'))).version === 2 && parse(as(AVERY, completeSql(tNew.id, 2))).result === 'completed',
+    'applied on a database that grants new functions to nobody, all five routines are still callable — the grants are the migration\'s own');
 
   say(`\n${failures === 0 ? '✓' : '✗'} ${checks} checks, ${failures} failed`);
   process.exitCode = failures === 0 ? 0 : 1;
