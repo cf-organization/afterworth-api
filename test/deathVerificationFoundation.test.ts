@@ -96,6 +96,14 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
     //   after-death condition is satisfied. Its first draft compared the state word locally
     //   (`= 'released'`); this audit refused it, and the comparison was removed rather than exempted.
     "vault_file_viewing.sql",
+    // ★ 0078. The owner's advance instruction is a DISCLOSURE consumer and is held to the argument-only
+    //   rule like 0072: the opener, the "no withdrawal after release" refusal and the withdrawable flag
+    //   all ask the after-death predicate. It is deliberately NOT exempt.
+    "after_release_file_view.sql",
+    // ★ 0078. Its one lifecycle comparison — "may the owner still CREATE an instruction?" (the estate is
+    //   active) — is a PROCESS gate on an owner action, never on what anyone may see. It lives alone in
+    //   this file so that exemption covers nothing else; see NON_DISCLOSURE_READERS below.
+    "after_release_living.sql",
   ] as const;
 
   /** Files that legitimately WRITE or gate on the lifecycle rather than disclose from it. */
@@ -243,7 +251,13 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
      * fiduciary running that process, and discloses nothing about the estate — asserted by
      * execution in db/tests/executor_workspace_authorization.sql §3 and §4.
      */
-    const NON_DISCLOSURE_READERS = [...LIFECYCLE_MODULES, "executor_workspace.sql"];
+    /*
+     * ★ 0078. `after_release_living.sql` holds one routine, `after_release_estate_living`, which answers
+     * whether the OWNER may still create an advance file-view instruction. It gates an owner action
+     * and returns a boolean to two owner-only callers; it discloses nothing. Opening the file after
+     * release is decided in after_release_file_view.sql by the predicate, which stays an evaluator.
+     */
+    const NON_DISCLOSURE_READERS = [...LIFECYCLE_MODULES, "executor_workspace.sql", "after_release_living.sql"];
     const evaluators = SANCTIONED_READER_CALLERS.filter((f) => !NON_DISCLOSURE_READERS.includes(f));
     for (const f of evaluators) {
       const code = sources.find((s) => s.file === f)!.code;
