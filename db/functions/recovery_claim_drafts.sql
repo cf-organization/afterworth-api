@@ -117,10 +117,10 @@ begin
       'evidence', (
         select coalesce(jsonb_agg(
                  case when x.usable
-                      then jsonb_build_object('doc_id', x.doc_id, 'title', x.title, 'usable', true)
-                      else jsonb_build_object('doc_id', null, 'title', null, 'usable', false) end
+                      then jsonb_build_object('doc_id', x.doc_id, 'title', x.title, 'usable', true, 'added_by_me', x.added_by_me)
+                      else jsonb_build_object('doc_id', null, 'title', null, 'usable', false, 'added_by_me', x.added_by_me) end
                  order by x.added_at, x.doc_id), '[]'::jsonb)
-          from (select e.doc_id, e.added_at, d.title,
+          from (select e.doc_id, e.added_at, d.title, e.added_by = v_uid as added_by_me,
                        public.asset_lead_can_review_document(e.doc_id, r.estate_id, v_uid) as usable
                   from public.asset_recovery_claim_draft_evidence e
                   join public.documents d on d.id = e.doc_id
@@ -168,13 +168,16 @@ $function$;
 revoke execute on function public.list_recovery_claim_evidence_options(uuid) from public, anon, service_role;
 grant  execute on function public.list_recovery_claim_evidence_options(uuid) to authenticated;
 
--- ── save_recovery_claim_draft(recovery, expected version, institution, note, documents) → jsonb ──
+-- ── save_recovery_claim_draft(recovery, expected version, institution, note, add, remove) → jsonb ──
+-- The attachment set after a save = what is attached − p_remove_doc_ids + p_add_doc_ids. Nothing else
+-- is removed: an attachment the caller cannot review is kept without the caller ever naming it.
 create or replace function public.save_recovery_claim_draft(
   p_recovery_id      uuid,
   p_expected_version integer,
   p_institution_name text,
   p_request_note     text,
-  p_evidence_doc_ids uuid[]
+  p_add_doc_ids      uuid[],
+  p_remove_doc_ids   uuid[]
 )
  returns jsonb
  language plpgsql
@@ -182,13 +185,17 @@ create or replace function public.save_recovery_claim_draft(
  set search_path to 'public'
 as $function$
 declare
-  v_uid      uuid := auth.uid();
-  r          public.asset_recoveries;
-  dr         public.asset_recovery_claim_drafts;
-  v_inst     text := nullif(btrim(coalesce(p_institution_name, '')), '');
-  v_note     text := nullif(btrim(coalesce(p_request_note, '')), '');
-  v_selected uuid[];
-  v_result   text;
+  v_uid       uuid := auth.uid();
+  r           public.asset_recoveries;
+  dr          public.asset_recovery_claim_drafts;
+  v_inst      text := nullif(btrim(coalesce(p_institution_name, '')), '');
+  v_note      text := nullif(btrim(coalesce(p_request_note, '')), '');
+  v_add       uuid[];
+  v_remove    uuid[];
+  v_existing  uuid[] := '{}'::uuid[];
+  v_added     integer;
+  v_removed   integer;
+  v_result    text;
 begin
   r := public.asset_recovery_claim_door(p_recovery_id, true);
 
@@ -206,17 +213,34 @@ begin
     raise exception 'request_note_too_long' using errcode = 'P0001';
   end if;
 
-  select coalesce(array_agg(distinct x), '{}'::uuid[]) into v_selected
-    from unnest(coalesce(p_evidence_doc_ids, '{}'::uuid[])) as x where x is not null;
-  if cardinality(v_selected) > 20 then
+  select coalesce(array_agg(distinct x), '{}'::uuid[]) into v_add
+    from unnest(coalesce(p_add_doc_ids, '{}'::uuid[])) as x where x is not null;
+  select coalesce(array_agg(distinct x), '{}'::uuid[]) into v_remove
+    from unnest(coalesce(p_remove_doc_ids, '{}'::uuid[])) as x where x is not null;
+  if v_add && v_remove then
+    raise exception 'evidence_conflict' using errcode = 'P0001';
+  end if;
+  if dr.id is not null then
+    select coalesce(array_agg(e.doc_id), '{}'::uuid[]) into v_existing
+      from public.asset_recovery_claim_draft_evidence e where e.draft_id = dr.id;
+  end if;
+  if (select count(*) from (select unnest(v_existing) union select unnest(v_add)) as after_change(doc_id)
+       where not (after_change.doc_id = any (v_remove))) > 20 then
     raise exception 'too_much_evidence' using errcode = 'P0001';
   end if;
+
   -- Ordered against any change to who may open a file in this estate (0072's own lock).
   perform public.file_view_take_locks(r.estate_id);
   -- One answer for "cannot review it now", "no such document" and "another estate's document".
-  if exists (select 1 from unnest(v_selected) as sel(doc_id)
+  if exists (select 1 from unnest(v_add) as sel(doc_id)
               where not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then
     raise exception 'evidence_not_usable' using errcode = 'P0001';
+  end if;
+  -- One answer for "not attached", "cannot review it now", "no such document" and "another estate's".
+  if exists (select 1 from unnest(v_remove) as sel(doc_id)
+              where not (sel.doc_id = any (v_existing))
+                 or not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then
+    raise exception 'evidence_not_removable' using errcode = 'P0001';
   end if;
 
   if dr.id is null then
@@ -234,19 +258,59 @@ begin
     v_result := 'saved';
   end if;
 
-  -- The selection REPLACES the previous one exactly: what is no longer sent is dropped.
+  -- Only what was named is removed. Only what is new is added; an existing attachment keeps who added
+  -- it and when.
   delete from public.asset_recovery_claim_draft_evidence e
-   where e.draft_id = dr.id and not (e.doc_id = any (v_selected));
+   where e.draft_id = dr.id and e.doc_id = any (v_remove);
+  get diagnostics v_removed = row_count;
   insert into public.asset_recovery_claim_draft_evidence (draft_id, doc_id, added_by)
-  select dr.id, sel.doc_id, v_uid from unnest(v_selected) as sel(doc_id)
+  select dr.id, sel.doc_id, v_uid from unnest(v_add) as sel(doc_id)
   on conflict (draft_id, doc_id) do nothing;
+  get diagnostics v_added = row_count;
 
   -- IDS AND COUNTS ONLY: neither the institution name nor the note is ever written to the audit log.
   perform public.write_audit('asset_recovery.claim_draft_saved', 'asset_recovery_claim_drafts', dr.id, r.estate_id,
     jsonb_build_object('recovery_id', r.id, 'draft_id', dr.id, 'version', dr.version, 'result', v_result,
-                       'evidence_documents', cardinality(v_selected)));
+                       'added', v_added, 'removed', v_removed,
+                       'preserved', cardinality(v_existing) - v_removed));
   return jsonb_build_object('draft_id', dr.id, 'version', dr.version, 'result', v_result);
 end;
 $function$;
-revoke execute on function public.save_recovery_claim_draft(uuid, integer, text, text, uuid[]) from public, anon, service_role;
-grant  execute on function public.save_recovery_claim_draft(uuid, integer, text, text, uuid[]) to authenticated;
+revoke execute on function public.save_recovery_claim_draft(uuid, integer, text, text, uuid[], uuid[]) from public, anon, service_role;
+grant  execute on function public.save_recovery_claim_draft(uuid, integer, text, text, uuid[], uuid[]) to authenticated;
+
+-- ── list_asset_recoveries(estate) → jsonb ───────────────────────────────────────────────────────
+-- The estate's recoveries, for the executor's dashboard. A PURE READ: no lock, no audit. The estate
+-- refusal is 0073's own: one answer for everyone who is not an active executor, and for no estate.
+create or replace function public.list_asset_recoveries(p_estate_id uuid)
+ returns jsonb
+ language plpgsql
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  v_uid uuid := auth.uid();
+begin
+  if v_uid is null then raise exception 'auth_required' using errcode = '42501'; end if;
+  if public.asset_lead_role(p_estate_id, v_uid) is distinct from 'executor' then
+    raise exception 'not_estate_participant' using errcode = '42501';
+  end if;
+  if not public.asset_leads_open(p_estate_id) then
+    raise exception 'leads_not_open' using errcode = 'P0001';
+  end if;
+  return jsonb_build_object('recoveries', (
+    select coalesce(jsonb_agg(jsonb_build_object(
+             'id', r.id,
+             'status', r.status,
+             'started_at', r.started_at,
+             'asset', jsonb_build_object('label', a.label),
+             'next_action', case when exists (select 1 from public.asset_recovery_claim_drafts dr where dr.recovery_id = r.id)
+                                 then 'continue_claim_draft' else 'prepare_claim_draft' end)
+           order by r.started_at desc, r.id), '[]'::jsonb)
+      from public.asset_recoveries r
+      join public.estate_assets a on a.id = r.asset_id
+     where r.estate_id = p_estate_id));
+end;
+$function$;
+revoke execute on function public.list_asset_recoveries(uuid) from public, anon, service_role;
+grant  execute on function public.list_asset_recoveries(uuid) to authenticated;

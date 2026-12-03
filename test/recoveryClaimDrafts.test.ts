@@ -5,8 +5,8 @@
  *   EXECUTION on a real database by scripts/verifyRecoveryClaimDrafts.mjs. This file holds the source
  *   text to what a reviewer would otherwise re-read: the mirror is the migration; 0075 changes no 0073
  *   object and names nothing from 0074; there is no submit routine and no status but 'draft'; every
- *   title is decided by the review predicate, never by can_access_document; and the audit row carries
- *   no text.
+ *   title is decided by the review predicate, never by can_access_document; a save removes only what it
+ *   names; and the audit row carries no text.
  */
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -22,7 +22,8 @@ const routine = (name: string) => {
   expect(from, `${name} is present`).toBeGreaterThan(-1);
   return code(migration.slice(from, migration.indexOf("$function$;", from)));
 };
-const ROUTINES = ["asset_recovery_claim_door", "get_asset_recovery", "list_recovery_claim_evidence_options", "save_recovery_claim_draft"];
+const ROUTINES = ["asset_recovery_claim_door", "get_asset_recovery", "list_recovery_claim_evidence_options", "save_recovery_claim_draft", "list_asset_recoveries"];
+const RECOVERY_ROUTINES = ["get_asset_recovery", "list_recovery_claim_evidence_options", "save_recovery_claim_draft"];
 
 describe("source of truth", () => {
   it("db/functions/recovery_claim_drafts.sql is the migration's own text below its prerequisite guard", () => {
@@ -46,7 +47,7 @@ describe("source of truth", () => {
 });
 
 describe("what 0075 creates, and what it never touches", () => {
-  it("creates exactly two tables and four functions", () => {
+  it("creates exactly two tables and five functions", () => {
     expect([...sql.matchAll(/create table if not exists public\.([a-z_]+)/g)].map((m) => m[1])).toEqual(["asset_recovery_claim_drafts", "asset_recovery_claim_draft_evidence"]);
     expect([...sql.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1])).toEqual(ROUTINES);
     expect(sql).not.toMatch(/create\s+(?:or\s+replace\s+)?(?:constraint\s+)?trigger|create\s+policy|alter\s+policy|\bdrop\s+/i);
@@ -77,8 +78,8 @@ describe("what 0075 creates, and what it never touches", () => {
     expect(sql).not.toMatch(/'(?:submitted|filed|sent|final)'/);
   });
 
-  it("privileges: three routines for signed-in people, one internal door, no table access", () => {
-    for (const fn of ["get_asset_recovery(uuid)", "list_recovery_claim_evidence_options(uuid)", "save_recovery_claim_draft(uuid, integer, text, text, uuid[])"]) {
+  it("privileges: four routines for signed-in people, one internal door, no table access", () => {
+    for (const fn of ["get_asset_recovery(uuid)", "list_recovery_claim_evidence_options(uuid)", "save_recovery_claim_draft(uuid, integer, text, text, uuid[], uuid[])", "list_asset_recoveries(uuid)"]) {
       expect(sql).toContain(`revoke execute on function public.${fn} from public, anon, service_role;`);
       expect(sql).toContain(`grant  execute on function public.${fn} to authenticated;`);
     }
@@ -87,7 +88,7 @@ describe("what 0075 creates, and what it never touches", () => {
       expect(sql).toContain(`alter table public.${t} enable row level security;`);
       expect(sql).toContain(`revoke all on table public.${t} from public, anon, authenticated, service_role;`);
     }
-    expect((sql.match(/\bgrant\b/gi) ?? []).length).toBe(3);
+    expect((sql.match(/\bgrant\b/gi) ?? []).length).toBe(4);
   });
 });
 
@@ -101,8 +102,8 @@ describe("the gate", () => {
     expect(door).not.toMatch(/is_estate_executor|is_estate_owner|estate_memberships|estate_designations/);
     expect([...door.matchAll(/raise exception '([a-z_]+)'/g)].map((m) => m[1])).toEqual(["auth_required", "recovery_not_found", "recovery_not_found", "leads_not_open"]);
   });
-  it("every public routine goes through the door, and nothing else decides who may call", () => {
-    for (const fn of ROUTINES.slice(1)) {
+  it("every single-recovery routine goes through the door, and nothing else decides who may call", () => {
+    for (const fn of RECOVERY_ROUTINES) {
       const body = routine(fn);
       expect(body, fn).toMatch(/r := public\.asset_recovery_claim_door\(p_recovery_id, (?:true|false)\);/);
       expect(body, fn).not.toMatch(/asset_lead_role|is_estate_executor|raise exception 'recovery_not_found'/);
@@ -111,6 +112,15 @@ describe("the gate", () => {
     expect(routine("get_asset_recovery")).toContain("asset_recovery_claim_door(p_recovery_id, false)");
     expect(routine("list_recovery_claim_evidence_options")).toContain("asset_recovery_claim_door(p_recovery_id, false)");
   });
+  it("the estate list asks 0073's executor rule of the estate, before whether leads are open, with 0073's estate refusal", () => {
+    const list = routine("list_asset_recoveries");
+    expect(list).toContain("if public.asset_lead_role(p_estate_id, v_uid) is distinct from 'executor' then");
+    expect(list.indexOf("asset_lead_role")).toBeLessThan(list.indexOf("asset_leads_open"));
+    expect([...list.matchAll(/raise exception '([a-z_]+)' using errcode = '([0-9A-Z]+)'/g)].map((m) => `${m[2]}:${m[1]}`)).toEqual(["42501:auth_required", "42501:not_estate_participant", "P0001:leads_not_open"]);
+    expect(list).not.toMatch(/is_estate_executor|is_estate_owner|estate_memberships|estate_designations|write_audit|for update|take_lock/);
+    expect(list).toContain("where r.estate_id = p_estate_id");
+    expect(list).toContain("order by r.started_at desc, r.id)");
+  });
 });
 
 describe("titles and usability", () => {
@@ -118,9 +128,10 @@ describe("titles and usability", () => {
     expect(sql).not.toContain("can_access_document");
     expect(sql).not.toContain("asset_lead_document_disclosed");
     expect(routine("get_asset_recovery")).toContain("public.asset_lead_can_review_document(e.doc_id, r.estate_id, v_uid) as usable");
-    expect(routine("get_asset_recovery")).toContain("else jsonb_build_object('doc_id', null, 'title', null, 'usable', false) end");
+    expect(routine("get_asset_recovery")).toContain("else jsonb_build_object('doc_id', null, 'title', null, 'usable', false, 'added_by_me', x.added_by_me) end");
     expect(routine("list_recovery_claim_evidence_options")).toContain("public.asset_lead_can_review_document(d.id, r.estate_id, v_uid)");
     expect(routine("save_recovery_claim_draft")).toContain("where not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then");
+    expect(routine("save_recovery_claim_draft")).toContain("where not (sel.doc_id = any (v_existing))\n                 or not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then");
   });
   it("a pattern for can_access_document would see it (detection sanity)", () => {
     expect("public.can_access_document(d.id)").toContain("can_access_document");
@@ -132,11 +143,14 @@ describe("what is returned and what is written", () => {
   it("the read has exactly the documented keys, and no value or sensitivity", () => {
     const get = routine("get_asset_recovery");
     expect([...new Set(keysOf(get))].sort()).toEqual(
-      ["asset", "category", "doc_id", "draft", "evidence", "id", "institution_name", "label", "lead_id", "next_action", "request_note", "started_at", "status", "subtype", "title", "updated_at", "updated_by_me", "usable", "version"].sort());
+      ["added_by_me", "asset", "category", "doc_id", "draft", "evidence", "id", "institution_name", "label", "lead_id", "next_action", "request_note", "started_at", "status", "subtype", "title", "updated_at", "updated_by_me", "usable", "version"].sort());
+    expect(get).toContain("then jsonb_build_object('doc_id', x.doc_id, 'title', x.title, 'usable', true, 'added_by_me', x.added_by_me)");
+    expect(get).toContain("else jsonb_build_object('doc_id', null, 'title', null, 'usable', false, 'added_by_me', x.added_by_me) end");
     expect(get).not.toMatch(/approximate_value|value_cents|sensitivity|currency/);
   });
-  it("options and save answer with exactly their keys", () => {
+  it("options, the estate list and save answer with exactly their keys", () => {
     expect([...new Set(keysOf(routine("list_recovery_claim_evidence_options")))].sort()).toEqual(["doc_id", "documents", "title"]);
+    expect([...new Set(keysOf(routine("list_asset_recoveries")))].sort()).toEqual(["asset", "id", "label", "next_action", "recoveries", "started_at", "status"]);
     const save = routine("save_recovery_claim_draft");
     expect(save.slice(save.lastIndexOf("return jsonb_build_object("))).toMatch(/return jsonb_build_object\('draft_id', dr\.id, 'version', dr\.version, 'result', v_result\);/);
   });
@@ -146,7 +160,26 @@ describe("what is returned and what is written", () => {
     expect(audit).toContain("'asset_recovery.claim_draft_saved'");
     expect(audit).not.toMatch(/v_note|v_inst|p_request_note|p_institution_name/);
     expect((save.match(/write_audit/g) ?? []).length).toBe(1);
+    expect(audit).toMatch(/'added', v_added, 'removed', v_removed,\s+'preserved', cardinality\(v_existing\) - v_removed\)/);
     expect(routine("get_asset_recovery")).not.toMatch(/write_audit|audit_logs|authorize_document_file_open|for update|take_lock/);
     expect(routine("list_recovery_claim_evidence_options")).not.toMatch(/write_audit|audit_logs|authorize_document_file_open|for update|take_lock/);
+  });
+});
+
+describe("a save removes only what it names", () => {
+  const save = routine("save_recovery_claim_draft");
+  it("takes separate add and remove lists", () => {
+    expect(save).toMatch(/p_add_doc_ids\s+uuid\[\],\s+p_remove_doc_ids\s+uuid\[\]\s+\)/);
+    expect(sql).not.toContain("p_evidence_doc_ids");
+  });
+  it("its one delete is restricted to the named ids, and its insert never overwrites", () => {
+    const deletes = [...save.matchAll(/delete from public\.asset_recovery_claim_draft_evidence e\s+where ([^;]+);/g)].map((m) => m[1].replace(/\s+/g, " "));
+    expect(deletes).toEqual(["e.draft_id = dr.id and e.doc_id = any (v_remove)"]);
+    expect(save).toContain("on conflict (draft_id, doc_id) do nothing;");
+    expect(save).not.toMatch(/do update/);
+  });
+  it("names every refusal it can give", () => {
+    expect([...new Set([...save.matchAll(/raise exception '([a-z_]+)'/g)].map((m) => m[1]))].sort()).toEqual(
+      ["draft_changed", "evidence_conflict", "evidence_not_removable", "evidence_not_usable", "institution_name_too_long", "request_note_too_long", "too_much_evidence"]);
   });
 });

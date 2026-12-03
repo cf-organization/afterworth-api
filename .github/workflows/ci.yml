@@ -120,13 +120,13 @@ jobs:
       # Recovery claim drafts (migration 0075, stacked on 0073). Builds a throwaway Postgres from
       # db/bootstrap + 0064–0069, 0071, 0072, 0073 and 0075 — not 0074 — walks a lead to a recovery
       # through 0073's real routines, and proves: one gate, 0073's executor rule, with one
-      # byte-identical recovery_not_found for a nonexistent recovery, another estate, the owner, a
-      # beneficiary, a professional, a trustee-only designee, a revoked executor and a stranger; the
-      # version rule and exactly one draft per recovery under two connections; a title only for a file
-      # the caller can read now (never from can_access_document), checked by withdrawing a grant and by
-      # turning off file viewing; a selection that replaces; an audit row with no text; pure reads; and
-      # that no inventory total moves. Runs every SQL block in docs/recovery-claim-drafts.md verbatim.
-      # Exits 2 without Docker.
+      # byte-identical refusal for everyone else on the three recovery routines and on the estate list;
+      # that a save removes only what it names, so a co-executor's document they cannot open survives
+      # every save and can be removed only by someone who can read it; added_by_me per caller; the
+      # version rule and one draft per recovery under two connections; a title only for a file the
+      # caller can read now (never from can_access_document); an audit row with counts and no text; pure
+      # reads; and that no inventory total moves. Runs every SQL block in docs/recovery-claim-drafts.md
+      # verbatim. Exits 2 without Docker.
       - name: Recovery claim drafts (container)
         run: npm run verify:recovery-claim-drafts
 

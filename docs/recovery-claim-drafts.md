@@ -25,13 +25,19 @@ status is `draft`, and nothing leaves the database.
 | `asset_recovery_claim_drafts` | table, one row per recovery at most (UNIQUE `recovery_id`) | nobody directly (RLS on, no policies, no client privileges) |
 | `asset_recovery_claim_draft_evidence` | table, `(draft_id, doc_id)` | nobody directly |
 | `asset_recovery_claim_door(recovery, lock)` | internal gate | no client role |
+| `list_asset_recoveries(estate)` | read (dashboard) | `authenticated` |
 | `get_asset_recovery(recovery)` | read | `authenticated` |
 | `list_recovery_claim_evidence_options(recovery)` | read | `authenticated` |
-| `save_recovery_claim_draft(recovery, expected_version, institution_name, request_note, evidence_doc_ids)` | write | `authenticated` |
+| `save_recovery_claim_draft(recovery, expected_version, institution_name, request_note, add_doc_ids, remove_doc_ids)` | write | `authenticated` |
+
+*Revised after owner review (2026-12-03), before 0075 was applied anywhere: a save no longer replaces
+the selection — it names what to add and what to remove — so one executor can never silently drop a
+document another executor attached; evidence items say whether the caller added them; and the
+estate-level list was added for the dashboard.*
 
 ## Who may call
 
-All three routines go through one internal door:
+The three single-recovery routines go through one internal door:
 
 - The caller must be an **active executor** of the recovery's estate, by 0073's rule
   (`asset_lead_role(estate, caller) = 'executor'`). A trustee designation alone is **not** enough.
@@ -45,6 +51,19 @@ All three routines go through one internal door:
 | an executor of the estate, while leads are not open | `P0001 leads_not_open` |
 
 The role is checked **before** whether leads are open, so only a gated executor can learn the second.
+
+`list_asset_recoveries` asks the same rule of the estate, and answers with 0073's own estate refusal:
+
+| Cause | Answer |
+|---|---|
+| no session | `42501 auth_required` |
+| no such estate; the owner; a beneficiary; a professional; a trustee-only person; a revoked executor; a stranger; another estate's executor | `42501 not_estate_participant` — one answer, the same bytes |
+| an executor of the estate, while leads are not open | `P0001 leads_not_open` |
+
+## `list_asset_recoveries(p_estate_id uuid) → jsonb`
+
+`{ "recoveries": [ { "id", "status": "open", "started_at", "asset": { "label" }, "next_action" } ] }`,
+newest first (`started_at desc`, then `id`). `next_action` is as in `get_asset_recovery`. A pure read.
 
 ## `get_asset_recovery(p_recovery_id uuid) → jsonb`
 
@@ -66,8 +85,11 @@ A pure read: no lock, no audit row, no file-open attempt.
   `{ "id", "version", "institution_name", "request_note", "updated_at", "updated_by_me", "evidence": [...] }`.
 - Each `evidence` item, ordered by when it was added then `doc_id`:
   - the caller can review the file **now** (`asset_lead_can_review_document`) →
-    `{ "doc_id", "title", "usable": true }`;
-  - otherwise → `{ "doc_id": null, "title": null, "usable": false }`.
+    `{ "doc_id", "title", "usable": true, "added_by_me" }`;
+  - otherwise → `{ "doc_id": null, "title": null, "usable": false, "added_by_me" }`.
+
+  `added_by_me` is on every item: whether the caller is the person who attached it. A co-executor's
+  document the caller cannot open is listed, with neither its id nor its title.
 
   **A title is never returned for a document the caller cannot currently review.** The title rule is
   `asset_lead_can_review_document` — 0072's own file-open resolver, or the executor's own
@@ -81,28 +103,41 @@ now, ordered by title then `doc_id`. A pure check: no file-open attempt, no audi
 
 ## `save_recovery_claim_draft(...) → jsonb`
 
+`save_recovery_claim_draft(p_recovery_id uuid, p_expected_version int, p_institution_name text,
+p_request_note text, p_add_doc_ids uuid[], p_remove_doc_ids uuid[])` →
 `{ "draft_id", "version", "result": "created" | "saved" }`.
+
+**The attachment set after a save = what is attached − `p_remove_doc_ids` + `p_add_doc_ids`.
+Nothing is removed implicitly.** A document the caller cannot review is always kept, and the caller
+never needs its id. Text fields are replaced by what is sent.
 
 In order, after the gate:
 
-1. **Locks:** 0073's per-estate lock (READ COMMITTED only), then the recovery's row lock, then 0072's
-   per-estate file lock — the order 0073's confirmation uses.
+1. **Locks:** 0073's per-estate lock (READ COMMITTED only), then the recovery's row lock.
 2. **Version:** with no draft yet, `p_expected_version` must be `null`; with a draft it must equal the
    current `version`. Otherwise `P0001 draft_changed`, and nothing changes. Two first saves at once
    are serialized by the lock: one creates, the other is told `draft_changed`.
 3. **Fields:** both text fields are trimmed and an empty value becomes `null`.
    `institution_name` over 200 characters → `institution_name_too_long`; `request_note` over 2000 →
    `request_note_too_long`.
-4. **Evidence:** nulls and duplicates are dropped. More than 20 documents → `too_much_evidence`. Every
-   document must be in the recovery's estate and reviewable by the caller **now**, else
-   `evidence_not_usable` — one answer for "not reviewable", "no such document" and "another estate's".
-5. **Write:** the draft is created at version 1 or updated with `version + 1`. The evidence selection
-   **replaces** the saved one exactly: a document the caller no longer sends is dropped; one still
-   sent keeps its original `added_at`.
+4. **Evidence:** nulls and duplicates are dropped from both arrays.
+   - The same id in both → `evidence_conflict`.
+   - More than 20 attachments after the change → `too_much_evidence`.
+   - Then 0072's per-estate file lock, and:
+   - every id to **add** must be in the recovery's estate and reviewable by the caller **now**, else
+     `evidence_not_usable` — one answer for "not reviewable", "no such document" and "another
+     estate's". Adding one already attached changes nothing about it (it keeps who added it and when);
+   - every id to **remove** must be **currently attached and reviewable by the caller now**, else
+     `evidence_not_removable` — one answer for "not attached", "not reviewable", "no such document"
+     and "another estate's". A person who has lost access to a document cannot remove it, and cannot
+     learn whether it was attached.
+5. **Write:** the draft is created at version 1 or updated with `version + 1`; the named documents are
+   removed and the new ones added.
 6. **Audit:** one `asset_recovery.claim_draft_saved` row with `recovery_id`, `draft_id`, `version`,
-   `result` and `evidence_documents` (a count). **Never** the institution name or the note.
+   `result` and three counts — `added`, `removed`, `preserved`. **Never** the institution name or the
+   note.
 
-A draft may be saved empty: all fields `null`, no evidence.
+A draft may be saved empty: all fields `null`, nothing added. Its existing attachments are kept.
 
 ## Nothing here is inventory
 
@@ -136,7 +171,7 @@ select
       where to_regclass('public.' || need.t) is null)                                             as prerequisites_missing,
   (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = 'public'
-      and p.proname in ('asset_recovery_claim_door', 'get_asset_recovery',
+      and p.proname in ('asset_recovery_claim_door', 'get_asset_recovery', 'list_asset_recoveries',
                         'list_recovery_claim_evidence_options', 'save_recovery_claim_draft'))
   + (select count(*) from (values ('asset_recovery_claim_drafts'), ('asset_recovery_claim_draft_evidence')) as t(n)
       where to_regclass('public.' || t.n) is not null)                                            as already_applied,
@@ -146,7 +181,7 @@ select
 **2 · Apply** `db/migrations/0075_20261203_recovery_claim_drafts.sql` as one transaction. If the API
 does not see the routines afterwards, `notify pgrst, 'reload schema';` is safe to run.
 
-**3 · Postcheck (read-only).** Expected: `2 | 2 | 0 | 0 | 1 | 4 | 3 | 0 | 0 | 1 | 0`.
+**3 · Postcheck (read-only).** Expected: `2 | 2 | 0 | 0 | 1 | 5 | 4 | 0 | 0 | 1 | 0`.
 
 ```sql
 -- postcheck-0075 (read-only)
@@ -156,7 +191,8 @@ with t as (
 ), f as (
   select p.oid, p.proname = 'asset_recovery_claim_door' as internal from pg_proc p join pg_namespace n on n.oid = p.pronamespace
    where n.nspname = 'public'
-     and p.proname in ('asset_recovery_claim_door', 'get_asset_recovery', 'list_recovery_claim_evidence_options', 'save_recovery_claim_draft')
+     and p.proname in ('asset_recovery_claim_door', 'get_asset_recovery', 'list_asset_recoveries',
+                       'list_recovery_claim_evidence_options', 'save_recovery_claim_draft')
 )
 select
   (select count(*) from t)                                                                          as tables,
@@ -175,12 +211,13 @@ select
      or has_function_privilege('public', f.oid, 'execute')))                                        as internal_reachable;
 ```
 
-**4 · Rollback.** Removes the four routines and the two tables (and every draft in them). Nothing
+**4 · Rollback.** Removes the five routines and the two tables (and every draft in them). Nothing
 0073 created is touched.
 
 ```sql
 -- rollback-0075
-drop function if exists public.save_recovery_claim_draft(uuid, integer, text, text, uuid[]);
+drop function if exists public.list_asset_recoveries(uuid);
+drop function if exists public.save_recovery_claim_draft(uuid, integer, text, text, uuid[], uuid[]);
 drop function if exists public.list_recovery_claim_evidence_options(uuid);
 drop function if exists public.get_asset_recovery(uuid);
 drop function if exists public.asset_recovery_claim_door(uuid, boolean);
