@@ -250,11 +250,11 @@ describe("source of truth", () => {
     expect("x := public.estate_lifecycle_state(d.estate_id) not in ('released')").toMatch(COMPARED);   // and the widened-opener mutant's spelling
   });
 
-  it("the runbook's routine lists name exactly the twelve routines 0078 defines that 0072 did not", () => {
+  it("the runbook's routine lists name exactly the thirteen routines 0078 defines that 0072 did not", () => {
     const m0072 = readFileSync(new URL("../db/migrations/0072_20261201_vault_file_viewing.sql", import.meta.url), "utf8");
     const of = (src: string) => new Set([...src.matchAll(/create (?:or replace )?function public\.([a-z_]+)\(/g)].map((m) => m[1]));
     const ours = [...of(migration)].filter((f) => !of(m0072).has(f)).sort();
-    expect(ours.length).toBe(12);
+    expect(ours.length).toBe(13);
     const runbook = readFileSync(new URL("../docs/after-release-file-view.md", import.meta.url), "utf8");
     for (const marker of ["preflight-0078", "postcheck-0078"]) {
       const block = [...runbook.matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]).find((b) => b.startsWith(`-- ${marker}`)) ?? "";

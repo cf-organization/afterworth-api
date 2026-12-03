@@ -79,6 +79,9 @@ create trigger document_file_view_instructions_guard
 -- owner's own session, the digest attested by the API over the bytes it read BEFORE the dialog; the
 -- id is the opaque single-use reference the dialog carries; 10 minutes; the requester's only. Any
 -- answer to a confirm spends it, and withdrawing spends every outstanding one for that grant.
+-- ★ Every path that ENDS an instruction also spends (`invalidated`) every pending confirmation it
+--   covers — and so does a change of the estate's owner. A spent reference never completes, even if
+--   eligibility is restored before Confirm: the owner must open a fresh dialog.
 create table if not exists public.document_file_view_instruction_confirmations (
   id                   uuid        not null default gen_random_uuid(),
   estate_id            uuid        not null references public.estates(id)       on delete cascade,
@@ -99,7 +102,7 @@ create table if not exists public.document_file_view_instruction_confirmations (
   constraint document_file_view_instruction_confirmations_attested_pair check ((content_sha256 is null) = (attested_at is null)),
   constraint document_file_view_instruction_confirmations_used_pair check ((used_at is null) = (outcome is null)),
   constraint document_file_view_instruction_confirmations_outcome check (
-    outcome is null or outcome in ('instructed', 'already_instructed', 'content_changed', 'withdrawn'))
+    outcome is null or outcome in ('instructed', 'already_instructed', 'content_changed', 'withdrawn', 'invalidated'))
 );
 create index if not exists document_file_view_instruction_confirmations_estate
   on public.document_file_view_instruction_confirmations (estate_id);
@@ -165,6 +168,10 @@ begin
   update public.document_file_view_instructions i
      set ended_at = clock_timestamp(), ended_reason = 'eligibility_lost'
    where i.estate_id = p_estate and i.ended_at is null and not public.after_release_qualifies(i.grant_id);
+  -- ★ pending confirmations for a grant that no longer qualifies are spent for good.
+  update public.document_file_view_instruction_confirmations c
+     set used_at = clock_timestamp(), outcome = 'invalidated'
+   where c.estate_id = p_estate and c.used_at is null and not public.after_release_qualifies(c.grant_id);
 end;
 $function$;
 revoke execute on function public.after_release_end_ineligible(uuid) from public, anon, authenticated, service_role;
@@ -181,6 +188,9 @@ begin
     update public.document_file_view_instructions
        set ended_at = clock_timestamp(), ended_reason = 'file_replaced'
      where document_id = new.id and ended_at is null;
+    update public.document_file_view_instruction_confirmations
+       set used_at = clock_timestamp(), outcome = 'invalidated'
+     where document_id = new.id and used_at is null;
   end if;
   perform public.after_release_end_ineligible(new.estate_id);
   if old.estate_id is distinct from new.estate_id then
@@ -214,6 +224,9 @@ begin
     update public.document_file_view_instructions
        set ended_at = clock_timestamp(), ended_reason = 'binding_changed'
      where grant_id = old.id and ended_at is null;
+    update public.document_file_view_instruction_confirmations
+       set used_at = clock_timestamp(), outcome = 'invalidated'
+     where grant_id = old.id and used_at is null;
   end if;
   perform public.after_release_end_ineligible(old.estate_id);
   return null;
@@ -227,6 +240,31 @@ create trigger access_grants_after_release_rule
   for each row
   when (old.document_id is not null or new.document_id is not null)
   execute function public.access_grants_after_release_rule();
+
+-- A change of the estate's OWNER spends every pending confirmation in the estate: a confirmation is the
+-- requester's, and the requester is no longer the person who may instruct. Instructions are not ended.
+create or replace function public.estates_after_release_rule()
+ returns trigger
+ language plpgsql
+ security definer
+ set search_path to 'public'
+as $function$
+begin
+  perform public.file_view_take_locks(new.id);
+  update public.document_file_view_instruction_confirmations
+     set used_at = clock_timestamp(), outcome = 'invalidated'
+   where estate_id = new.id and used_at is null;
+  return null;
+end;
+$function$;
+revoke execute on function public.estates_after_release_rule() from public, anon, authenticated, service_role;
+
+drop trigger if exists estates_after_release_rule on public.estates;
+create trigger estates_after_release_rule
+  after update on public.estates
+  for each row
+  when (old.owner_id is distinct from new.owner_id)
+  execute function public.estates_after_release_rule();
 
 -- ── after_release_check_binding(owner, estate, document, person, grant, version) ──────  [INTERNAL]
 -- The instruction's counterpart of 0072's `file_view_check_binding`: ownership, the five identities,
@@ -494,6 +532,9 @@ grant  execute on function public.complete_after_release_file_view(uuid, text) t
 -- ── withdraw_after_release_file_view(grant) → text ──────────────────────────────────────  [OWNER]
 -- The owner withdraws. Allowed at any time before release — a running death process included — and
 -- never after it (`after_release_released`). Spends every outstanding confirmation for the grant.
+-- ★ Ownership and the grant's binding are read again UNDER the estate lock: a check made before the
+--   lock is stale by the time anything is written. A stale caller changes nothing and gets the same
+--   refusal as any non-owner; an instruction no longer naming what its grant names is not touched.
 create or replace function public.withdraw_after_release_file_view(p_grant_id uuid)
  returns text
  language plpgsql
@@ -503,8 +544,9 @@ as $function$
 declare
   v_uid uuid := auth.uid();
   g     public.access_grants%rowtype;
-  v_id  uuid;
-  v_n   integer;
+  v_id     uuid;
+  v_n      integer;
+  v_estate uuid;
 begin
   if v_uid is null then raise exception 'auth_required' using errcode = '42501'; end if;
   select * into g from public.access_grants where id = p_grant_id;
@@ -512,7 +554,13 @@ begin
     raise exception 'not_estate_owner' using errcode = '42501';
   end if;
 
-  perform public.file_view_take_locks(g.estate_id);
+  v_estate := g.estate_id;
+  perform public.file_view_take_locks(v_estate);
+  -- AFTER the lock: the grant and ownership, read again — and the grant still in the estate locked.
+  select * into g from public.access_grants where id = p_grant_id;
+  if not found or g.estate_id is distinct from v_estate or not public.is_estate_owner(g.estate_id) then
+    raise exception 'not_estate_owner' using errcode = '42501';
+  end if;
   if coalesce(public.release_condition_satisfied(
        'after_verified_death', null, 'standard', public.estate_lifecycle_state(g.estate_id)), false) then
     raise exception 'after_release_released' using errcode = 'P0001';
@@ -520,6 +568,7 @@ begin
   update public.document_file_view_instructions
      set ended_at = clock_timestamp(), ended_reason = 'owner_withdrew'
    where grant_id = p_grant_id and ended_at is null
+     and estate_id = g.estate_id and document_id = g.document_id and grantee_user_id = g.grantee_user_id
   returning id into v_id;
   update public.document_file_view_instruction_confirmations
      set used_at = clock_timestamp(), outcome = 'withdrawn'
