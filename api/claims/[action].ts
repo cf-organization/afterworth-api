@@ -33,10 +33,16 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { enforce } from "../../lib/rateLimit.js";
 import { verifyJwt, getAuthedSupabaseClient, AuthError } from "../../lib/auth.js";
+import { openDeathEvidenceFile } from "../../lib/deathEvidence/evidenceFiles.js";
+import { productionEvidenceFileDeps } from "../../lib/deathEvidence/wiring.js";
+import { purgeDeathEvidenceCase, sweepDeathEvidenceOrphans } from "../../lib/deathEvidence/evidenceRemoval.js";
 import { claimAndDeliverOwnerNotices, OWNER_NOTICE_BATCH } from "../../lib/ownerNotices/drain.js";
 import { drainOutbox, emptyDrain, isRoutineNotCallable, makePurgeRecorder, makeRemovalGate, purgeAndRecord, queueReflects, readGuardInstallation, readPurgeBatch, settlePurgeHalf, sweepClaimed, type Remover } from "../../lib/storage/guardedRemoval.js";
 
-const ACTIONS = new Set(["view_evidence", "sweep_orphans", "purge_document"]);
+const ACTIONS = new Set([
+  "view_evidence", "sweep_orphans", "purge_document", "view_death_evidence",
+  "sweep_death_evidence_orphans", "purge_death_evidence_case",
+]);
 const SLOTS = new Set(["death_cert", "executor_id"]);
 const DOCUMENTS_BUCKET = "documents";
 const FALLBACK_MAX_BYTES = 25 * 1024 * 1024; // only if the admin_authorize RPC omits max_upload_bytes.
@@ -419,6 +425,39 @@ export async function POST(req: Request): Promise<Response> {
 
   if (action === "purge_document") {
     return handlePurgeDocument(req, user.jwt, o);
+  }
+
+  if (action === "sweep_death_evidence_orphans") {
+    //   { graceMinutes? } -> claim (admin gate, in the routine) copies no receipt points at, then gate ->
+    //   remove -> record each. Never selects a bound copy. Refuses while guarded deletion is paused.
+    const g = o.graceMinutes === undefined ? 60 : o.graceMinutes;
+    if (typeof g !== "number" || !Number.isInteger(g) || g < 0 || g > 10_080) return errorResponse(400, "invalid_request");
+    const limited = await enforce(req, "claims_sweep_death_evidence_orphans");
+    if (limited) return limited;
+    return sweepDeathEvidenceOrphans(productionEvidenceFileDeps(user.jwt), { graceMinutes: g });
+  }
+
+  if (action === "purge_death_evidence_case") {
+    //   { caseId, reason } -> every evidence copy of one case that is no longer open is removed through the
+    //   gate, and the purge completes only if nothing remains under its prefix. The case and its receipts are
+    //   kept (retention unchanged); once complete, deleting the case strands nothing.
+    const caseId = typeof o.caseId === "string" ? o.caseId.trim().toLowerCase() : "";
+    const reason = typeof o.reason === "string" ? o.reason.trim() : "";
+    if (!UUID_RE.test(caseId) || reason.length < 3 || reason.length > 500) return errorResponse(400, "invalid_request");
+    const limited = await enforce(req, "claims_purge_death_evidence_case");
+    if (limited) return limited;
+    return purgeDeathEvidenceCase(productionEvidenceFileDeps(user.jwt), { caseId, reason });
+  }
+
+  if (action === "view_death_evidence") {
+    //   { evidenceId } -> the bytes bound to THIS death-verification receipt (verified against its recorded
+    //   digest), or 409 with the reason it cannot be opened. Admin gate (MFA, fresh) in the routine.
+    //   Migration 0079; see lib/deathEvidence/evidenceFiles.ts.
+    const evidenceId = typeof o.evidenceId === "string" ? o.evidenceId.trim().toLowerCase() : "";
+    if (!UUID_RE.test(evidenceId)) return errorResponse(400, "invalid_request");
+    const limited = await enforce(req, "claims_view_death_evidence");
+    if (limited) return limited;
+    return openDeathEvidenceFile(productionEvidenceFileDeps(user.jwt), evidenceId);
   }
 
   // ---- view_evidence ----

@@ -103,6 +103,7 @@ const REGISTRY: Record<string, BucketConfig> = {
   vault_grants_prepare_after_release_file_view:  { tier: 2, keyBy: "user", limit: 20, window: "1 m" },
   vault_grants_confirm_after_release_file_view:  { tier: 2, keyBy: "user", limit: 20, window: "1 m" },
   vault_grants_withdraw_after_release_file_view: { tier: 2, keyBy: "user", limit: 20, window: "1 m" }, // security-positive; must not block on outage
+  vault_grants_submit_death_evidence: { tier: 2, keyBy: "user", limit: 20, window: "1 m" },
   vault_grants_list_asset:       { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
   vault_documents:               { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
   vault_members:                 { tier: 2, keyBy: "user", limit: 30, window: "1 m" },
@@ -128,6 +129,10 @@ const REGISTRY: Record<string, BucketConfig> = {
   // the RPC's admin gate (auth->is_admin->aal2->freshness) is the security boundary; this bounds a scripted
   // pull of PII scans. 60/min covers a reviewer opening both docs across several claims per minute.
   claims_view_evidence:          { tier: 2, keyBy: "user", limit: 60, window: "1 m" },
+  claims_view_death_evidence:    { tier: 2, keyBy: "user", limit: 60, window: "1 m" },
+  // Death-evidence copy removal (0079): admin-gated in the routines; rare, deliberate actions.
+  claims_sweep_death_evidence_orphans: { tier: 2, keyBy: "user", limit: 10, window: "1 m" },
+  claims_purge_death_evidence_case:    { tier: 2, keyBy: "user", limit: 10, window: "1 m" },
   // Admin orphan-sweep (api/claims/[action].ts -> list_orphan_storage_objects + service-role remove). Tier-2
   // anti-abuse; the admin gate in the RPC is the boundary. Low limit — a sweep is a rare deliberate action.
   claims_sweep_orphans:          { tier: 2, keyBy: "user", limit: 10, window: "1 m" },

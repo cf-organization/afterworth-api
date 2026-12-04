@@ -649,8 +649,8 @@ describe("the five route actions", () => {
     const route = readFileSync(new URL("../api/vault/grants/[action].ts", import.meta.url), "utf8");
     const set = route.slice(route.indexOf("const ACTIONS = new Set(["), route.indexOf("]);", route.indexOf("const ACTIONS = new Set([")));
     const actions = [...set.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
-    expect(actions).toEqual(expect.arrayContaining(["create", "list", "open_file", "prepare_file_view", "allow_file_view", "turn_off_file_view", "file_view_state"]));
-    expect(actions.length).toBe(16);   // ★ 0078: + prepare/confirm/withdraw_after_release_file_view
+    expect(actions).toEqual(expect.arrayContaining(["create", "list", "open_file", "prepare_file_view", "allow_file_view", "turn_off_file_view", "file_view_state", "prepare_after_release_file_view", "confirm_after_release_file_view", "withdraw_after_release_file_view", "submit_death_evidence"]));
+    expect(actions.length).toBe(17);   // ★ 0078: + prepare/confirm/withdraw_after_release_file_view; 0079: + submit_death_evidence
     const registry = readFileSync(new URL("../lib/rateLimit.ts", import.meta.url), "utf8");
     const missing = actions.filter((a) => !new RegExp(`^\\s*vault_grants_${a}:\\s*\\{`, "m").test(registry));
     expect(missing).toEqual([]);

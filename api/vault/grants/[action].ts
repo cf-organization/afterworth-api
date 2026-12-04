@@ -52,6 +52,8 @@ import {
   readFileViewState, turnOffDocumentFileView,
   confirmAfterReleaseFileView, prepareAfterReleaseFileView, withdrawAfterReleaseFileView,
 } from "../../../lib/vault/fileViewing.js";
+import { submitDeathEvidence } from "../../../lib/deathEvidence/evidenceFiles.js";
+import { productionEvidenceFileDeps } from "../../../lib/deathEvidence/wiring.js";
 
 const DOCUMENTS_BUCKET = "documents";
 
@@ -123,6 +125,9 @@ const ACTIONS = new Set([
   "file_view_state", "prepare_file_view", "allow_file_view", "turn_off_file_view", "open_file",
   // The owner's advance instruction (migration 0078), in the same function for the same reason.
   "prepare_after_release_file_view", "confirm_after_release_file_view", "withdraw_after_release_file_view",
+  // Death-verification evidence (migration 0079): a representative sends ONE revision of a Vault file.
+  // Here for the same ceiling reason; a thin call into lib/deathEvidence/evidenceFiles.ts.
+  "submit_death_evidence",
 ]);
 const ROLES = new Set(["beneficiary", "professional_delegate"]);
 const TIERS = new Set([
@@ -231,6 +236,19 @@ export async function POST(req: Request): Promise<Response> {
   const rateLimitResponse = await enforce(req, `vault_grants_${action}`);
   if (rateLimitResponse) {
     return rateLimitResponse;
+  }
+
+  // ----- Death-verification evidence (0079); see lib/deathEvidence/evidenceFiles.ts. -----
+  if (action === "submit_death_evidence") {
+    //   { caseId, documentId, fileVersion } -> 201 { result: "recorded", evidenceId, fileVersion }
+    //                                        | 200 { result: "existing", evidenceId, fileVersion }
+    //                                        | 409 { error: case_not_open | doc_not_in_estate | evidence_file_changed | ... }
+    //   The revision is REQUIRED: the send names the bytes, it never takes "whatever is there now".
+    const caseId = typeof o.caseId === "string" ? o.caseId.trim().toLowerCase() : "";
+    const documentId = typeof o.documentId === "string" ? o.documentId.trim().toLowerCase() : "";
+    const fileVersion = typeof o.fileVersion === "number" && Number.isInteger(o.fileVersion) && o.fileVersion >= 1 ? o.fileVersion : null;
+    if (!UUID_RE.test(caseId) || !UUID_RE.test(documentId) || fileVersion === null) return errorResponse(400, "invalid_request");
+    return submitDeathEvidence(productionEvidenceFileDeps(user.jwt), { caseId, documentId, fileVersion });
   }
 
   // ----- Vault file viewing (0072). Each is decided by its routine; see lib/vault/fileViewing.ts. -----
