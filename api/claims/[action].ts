@@ -33,10 +33,12 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { enforce } from "../../lib/rateLimit.js";
 import { verifyJwt, getAuthedSupabaseClient, AuthError } from "../../lib/auth.js";
+import { openDeathEvidenceFile } from "../../lib/deathEvidence/evidenceFiles.js";
+import { productionEvidenceFileDeps } from "../../lib/deathEvidence/wiring.js";
 import { claimAndDeliverOwnerNotices, OWNER_NOTICE_BATCH } from "../../lib/ownerNotices/drain.js";
 import { drainOutbox, emptyDrain, isRoutineNotCallable, makePurgeRecorder, makeRemovalGate, purgeAndRecord, queueReflects, readGuardInstallation, readPurgeBatch, settlePurgeHalf, sweepClaimed, type Remover } from "../../lib/storage/guardedRemoval.js";
 
-const ACTIONS = new Set(["view_evidence", "sweep_orphans", "purge_document"]);
+const ACTIONS = new Set(["view_evidence", "sweep_orphans", "purge_document", "view_death_evidence"]);
 const SLOTS = new Set(["death_cert", "executor_id"]);
 const DOCUMENTS_BUCKET = "documents";
 const FALLBACK_MAX_BYTES = 25 * 1024 * 1024; // only if the admin_authorize RPC omits max_upload_bytes.
@@ -419,6 +421,17 @@ export async function POST(req: Request): Promise<Response> {
 
   if (action === "purge_document") {
     return handlePurgeDocument(req, user.jwt, o);
+  }
+
+  if (action === "view_death_evidence") {
+    //   { evidenceId } -> the bytes bound to THIS death-verification receipt (verified against its recorded
+    //   digest), or 409 with the reason it cannot be opened. Admin gate (MFA, fresh) in the routine.
+    //   Migration 0079; see lib/deathEvidence/evidenceFiles.ts.
+    const evidenceId = typeof o.evidenceId === "string" ? o.evidenceId.trim().toLowerCase() : "";
+    if (!UUID_RE.test(evidenceId)) return errorResponse(400, "invalid_request");
+    const limited = await enforce(req, "claims_view_death_evidence");
+    if (limited) return limited;
+    return openDeathEvidenceFile(productionEvidenceFileDeps(user.jwt), evidenceId);
   }
 
   // ---- view_evidence ----

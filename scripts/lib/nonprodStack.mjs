@@ -54,6 +54,8 @@ export function startStack({ root, name, pgImage = 'postgres:17', extra = [], up
     -- 0061's new-user trigger reads the platform's auth.users.raw_user_meta_data, which the shim omits.
     alter table auth.users add column if not exists raw_user_meta_data jsonb;
     alter table storage.objects add column if not exists metadata jsonb, add column if not exists created_at timestamptz default now();
+    -- The platform's buckets carry a public flag (0079 creates a private bucket and checks it).
+    alter table storage.buckets add column if not exists public boolean default false;
     create unique index if not exists verify_objects_name on storage.objects (bucket_id, name);
     insert into storage.buckets (id, name) values ('documents', 'documents') on conflict do nothing;`, 'verification overrides');
 

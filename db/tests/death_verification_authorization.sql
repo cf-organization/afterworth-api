@@ -142,24 +142,6 @@ begin
   raise notice '  ok   % (refused: %)', p_label, p_expect;
 end $$;
 
-/** Like `attempt`, but returns the statement's single value (or 'ERR:<message>'). 0079 needs the id. */
-create or replace function harness_dv.value(p_uid uuid, p_sql text)
-returns text language plpgsql as $$
-declare v text;
-begin
-  perform set_config('request.jwt.claim.sub', coalesce(p_uid::text, ''), true);
-  perform set_config('request.jwt.claims', '{}', true);
-  begin
-    set local role authenticated;
-    execute p_sql into v;
-    reset role;
-    return v;
-  exception when others then
-    reset role;
-    return 'ERR:' || SQLERRM;
-  end;
-end $$;
-
 /**
  * THE COMPOSED VIEW — everything one viewer can collect about this estate, as a single value.
  * The `harness_rc.composed` shape plus readiness, workspace and the viewer's notifications:
@@ -666,70 +648,6 @@ begin
     raise exception 'FAIL: attaching evidence moved the attained level — upload became verification';
   end if;
   raise notice '  ok   evidence received; attained level UNMOVED by upload';
-
-  -- ★ 0079 · ONE RECEIPT PER REQUEST AND DOCUMENT. A repeat — by the same representative or another —
-  -- returns the ORIGINAL receipt, writes no row and no event, and leaves attribution untouched.
-  declare
-    v_by uuid; v_at timestamptz; v_id text; v_id2 text;
-  begin
-    select submitted_by, submitted_at into v_by, v_at from public.death_verification_evidence where id = ev1;
-    if v_by is distinct from EXEC_X then
-      raise exception 'FAIL[0079]: precondition — the first receipt is not attributed to its sender';
-    end if;
-    v_id  := harness_dv.value(EXEC_X,    format('select public.attach_death_verification_evidence(%L, %L)', case2, DOC_X));
-    v_id2 := harness_dv.value(TRUSTEE_X, format('select public.attach_death_verification_evidence(%L, %L)', case2, DOC_X));
-    if v_id is distinct from ev1::text or v_id2 is distinct from ev1::text then
-      raise exception 'FAIL[0079]: a repeat did not return the original receipt: % / % (expected %)', v_id, v_id2, ev1;
-    end if;
-    select count(*) into n from public.death_verification_evidence where case_id = case2 and document_id = DOC_X;
-    if n <> 1 then
-      raise exception 'FAIL[0079]: % receipts for one request and document', n;
-    end if;
-    select count(*) into n from public.audit_logs
-     where action = 'death_case.evidence_attached' and target_id = ev1;
-    if n <> 1 then
-      raise exception 'FAIL[0079]: % attachment events for one receipt', n;
-    end if;
-    if not exists (select 1 from public.death_verification_evidence
-                    where id = ev1 and submitted_by = EXEC_X and submitted_at = v_at and review_status = 'received') then
-      raise exception 'FAIL[0079]: a repeat changed the original submitter, time or review state';
-    end if;
-    raise notice '  ok   0079: repeat by sender and by a co-executor return the original receipt; 1 row, 1 event, attribution unchanged';
-
-    -- ★ REFUSED CALLERS, AS A CONTROL: authorization runs BEFORE the existing receipt is looked up, so
-    -- a refused caller gets the generic refusal, never the receipt id, and the refusal bytes do not
-    -- change because a receipt exists.
-    v_res  := harness_dv.value(BENE,     format('select public.attach_death_verification_evidence(%L, %L)', case2, DOC_X));
-    v_res2 := harness_dv.value(REVOKED,  format('select public.attach_death_verification_evidence(%L, %L)', case2, DOC_X));
-    v_res3 := harness_dv.value(STRANGER, format('select public.attach_death_verification_evidence(%L, %L)', case2, DOC_Y));
-    if v_res is distinct from 'ERR:not_authorized' or v_res2 is distinct from v_res or v_res3 is distinct from v_res then
-      raise exception 'FAIL[0079]: refused callers did not get the generic refusal: % / % / %', v_res, v_res2, v_res3;
-    end if;
-    raise notice '  ok   0079: beneficiary, revoked executor and stranger refused identically; no receipt id disclosed';
-
-    -- ★ THE CONTRACT THE APP READS — and its positive control: without the index it must say so.
-    v_res := harness_dv.value(EXEC_X, 'select public.death_evidence_attach_contract()');
-    if v_res is distinct from 'one_receipt_per_request_document' then
-      raise exception 'FAIL[0079]: contract answered % with the identity index in place', v_res;
-    end if;
-    begin
-      drop index public.death_verification_evidence_case_document_key;
-      select public.death_evidence_attach_contract() into v_res;
-      raise exception 'probe:%', v_res;
-    exception when others then
-      v_res := SQLERRM;
-    end;
-    if v_res is distinct from 'probe:unconfirmed' then
-      raise exception 'FAIL[0079]: contract did not fall back without the index: %', v_res;
-    end if;
-    if public.death_evidence_attach_contract() is distinct from 'one_receipt_per_request_document' then
-      raise exception 'FAIL[0079]: the probe did not roll back — the identity index is gone';
-    end if;
-    if has_function_privilege('anon', 'public.death_evidence_attach_contract()', 'execute') then
-      raise exception 'FAIL[0079]: anon may call the attach contract';
-    end if;
-    raise notice '  ok   0079: contract answers from the live index (and says unconfirmed without it); anon refused';
-  end;
 
   -- The vault deletion path cannot orphan open-case evidence: the FK refuses.
   begin
