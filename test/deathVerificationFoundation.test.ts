@@ -179,7 +179,14 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
    * Adding the file to `LIFECYCLE_TABLE_READERS` would have granted it SELECT against the table, which
    * it does not need. The test below holds it to trigger statements and nothing else.
    */
-  const LIFECYCLE_TABLE_REACTORS = ["vault_file_viewing.sql"];
+  /*
+   * ★ 0078. `after_release_living.sql` attaches ONE after-trigger to the table: when the estate leaves its
+   * living state (a death case is opened) every pending after-release CONFIRMATION in the estate is spent,
+   * so a dialog the owner opened while living cannot be confirmed later. Its function asks the process
+   * gate `after_release_estate_living` (reader-based), never selects from the table, never writes it, and
+   * decides nothing anyone may see — confirmed instructions are untouched. Same narrow privilege as 0072.
+   */
+  const LIFECYCLE_TABLE_REACTORS = ["vault_file_viewing.sql", "after_release_living.sql"];
 
   const namesTheReader = (code: string) => /\bpublic\.estate_lifecycle_state\s*\(/.test(code);
   const namesTheTable = (code: string) => /\bpublic\.estate_lifecycle\b(?!_state)/.test(code);

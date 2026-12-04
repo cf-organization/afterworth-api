@@ -90,7 +90,7 @@ if (process.argv.includes('--mutants')) {
     ['an instruction can be created at any time, after release included', (s) => s.replace("  select public.estate_lifecycle_state(p_estate) = 'active';", "  select true;")],
     ['a withdrawal is allowed after release', (s) => s.replace("  if coalesce(public.release_condition_satisfied(\n       'after_verified_death', null, 'standard', public.estate_lifecycle_state(g.estate_id)), false) then\n    raise exception 'after_release_released'", "  if false then\n    raise exception 'after_release_released'")],
     ['a withdrawal leaves outstanding confirmations usable', (s) => s.replace("     set used_at = clock_timestamp(), outcome = 'withdrawn'\n   where grant_id = p_grant_id and used_at is null;", "     set used_at = clock_timestamp(), outcome = 'withdrawn'\n   where false;")],
-    ['someone who is not the owner may withdraw (both ownership checks removed)', (s) => s.replace("  select * into g from public.access_grants where id = p_grant_id;\n  if not found or not public.is_estate_owner(g.estate_id) then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n\n  v_estate := g.estate_id;", "  select * into g from public.access_grants where id = p_grant_id;\n  if not found then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n\n  v_estate := g.estate_id;").replace("  if not found or g.estate_id is distinct from v_estate or not public.is_estate_owner(g.estate_id) then", "  if not found or g.estate_id is distinct from v_estate then")],
+    ['someone who is not the owner may withdraw (both ownership checks removed)', (s) => s.replace("  select * into g from public.access_grants where id = p_grant_id;\n  if not found or not public.is_estate_owner(g.estate_id) then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n\n  -- The ORIGINAL binding, as the owner asked about it.\n  v_estate := g.estate_id;", "  select * into g from public.access_grants where id = p_grant_id;\n  if not found then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n\n  -- The ORIGINAL binding, as the owner asked about it.\n  v_estate := g.estate_id;").replace("  if not found or g.estate_id is distinct from v_estate or not public.is_estate_owner(g.estate_id) then", "  if not found or g.estate_id is distinct from v_estate then")],
     ['someone who is not the owner may create', (s) => s.replace("  if not found or not public.file_view_owner_is(p_owner_id, g.estate_id) then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n  if g.estate_id is distinct from p_estate_id", "  if not found then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n  if g.estate_id is distinct from p_estate_id")],
     ['the server connection may create an instruction by itself', (s) => s.replace("revoke execute on function public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer) from public, anon, service_role;", "revoke execute on function public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer) from public, anon;")],
     ['a signed-in client may complete an instruction with a digest of their choosing', (s) => s.replace("revoke execute on function public.complete_after_release_file_view(uuid, text) from public, anon, authenticated;", "revoke execute on function public.complete_after_release_file_view(uuid, text) from public, anon;")],
@@ -103,7 +103,13 @@ if (process.argv.includes('--mutants')) {
     ['pending confirmations survive a replaced file', (s) => s.replace("    update public.document_file_view_instruction_confirmations\n       set used_at = clock_timestamp(), outcome = 'invalidated'\n     where document_id = new.id and used_at is null;\n", '')],
     ['pending confirmations survive a change of the estate owner', (s) => s.replace("  when (old.owner_id is distinct from new.owner_id)\n  execute function public.estates_after_release_rule();", "  when (false)\n  execute function public.estates_after_release_rule();")],
     ['the withdrawal does not re-check ownership under the lock (recheck deleted)', (s) => s.replace("  -- AFTER the lock: the grant and ownership, read again — and the grant still in the estate locked.\n  select * into g from public.access_grants where id = p_grant_id;\n  if not found or g.estate_id is distinct from v_estate or not public.is_estate_owner(g.estate_id) then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n", '')],
-    ['the withdrawal re-checks ownership BEFORE the lock (recheck moved)', (s) => { const block = "  -- AFTER the lock: the grant and ownership, read again — and the grant still in the estate locked.\n  select * into g from public.access_grants where id = p_grant_id;\n  if not found or g.estate_id is distinct from v_estate or not public.is_estate_owner(g.estate_id) then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n"; return s.replace(block, '').replace("  v_estate := g.estate_id;\n  perform public.file_view_take_locks(v_estate);\n", "  v_estate := g.estate_id;\n" + block + "  perform public.file_view_take_locks(v_estate);\n"); }],
+    ['the withdrawal re-checks ownership BEFORE the lock (recheck moved)', (s) => { const block = "  -- AFTER the lock: the grant and ownership, read again — and the grant still in the estate locked.\n  select * into g from public.access_grants where id = p_grant_id;\n  if not found or g.estate_id is distinct from v_estate or not public.is_estate_owner(g.estate_id) then\n    raise exception 'not_estate_owner' using errcode = '42501';\n  end if;\n"; return s.replace(block, '').replace("  perform public.file_view_take_locks(v_estate);\n", block + "  perform public.file_view_take_locks(v_estate);\n"); }],
+    ['the withdrawal does not compare the grant\'s binding with the original under the lock', (s) => s.replace("  if g.document_id is distinct from v_doc or g.grantee_user_id is distinct from v_person then\n    raise exception 'file_view_binding_changed' using errcode = 'P0001';\n  end if;\n", '')],
+    // ── consent lifetime ──
+    ['opening a death case leaves pending confirmations usable', (s) => s.replace("  if coalesce(public.after_release_estate_living(new.estate_id), false) then\n    return null;\n  end if;\n  perform public.file_view_take_locks(new.estate_id);", "  return null;\n  perform public.file_view_take_locks(new.estate_id);")],
+    ['opening a death case also ends confirmed instructions', (s) => s.replace("   where estate_id = new.estate_id and used_at is null;\n  return null;", "   where estate_id = new.estate_id and used_at is null;\n  update public.document_file_view_instructions set ended_at = clock_timestamp(), ended_reason = 'eligibility_lost'\n   where estate_id = new.estate_id and ended_at is null;\n  return null;")],
+    ['an owner change leaves the former owner\'s instructions live', (s) => s.replace("  update public.document_file_view_instructions\n     set ended_at = clock_timestamp(), ended_reason = 'owner_changed'\n   where estate_id = new.id and ended_at is null;\n", '')],
+    ['changing the owner back revives the instructions the change ended', (s) => s.replace("  if old.ended_at is not null then\n    raise exception 'after_release_instruction_ended_is_final' using errcode = 'P0001';\n  end if;\n", '').replace("   where estate_id = new.id and used_at is null;\n  return null;", "   where estate_id = new.id and used_at is null;\n  update public.document_file_view_instructions set ended_at = null, ended_reason = null\n   where estate_id = new.id and ended_reason = 'owner_changed' and instructed_by_user_id = new.owner_id;\n  return null;")],
     ['the attempt does not name the instruction (and the opener is recorded as a grantee)', (s) => s.replace("  values (r.estate_id, p_document_id, v_uid, r.opener, r.approval_id, r.instruction_id, r.file_version,", "  values (r.estate_id, p_document_id, v_uid, case when r.opener = 'instruction' then 'grantee' else r.opener end, r.approval_id, null, r.file_version,")],
     ['the open audit does not name the instruction', (s) => s.replace("'approval_id', r.approval_id, 'instruction_id', r.instruction_id, 'grant_id', r.grant_id,\n                       'attempt_id', v_id, 'via', 'authorize_document_file_open'", "'approval_id', r.approval_id, 'grant_id', r.grant_id,\n                       'attempt_id', v_id, 'via', 'authorize_document_file_open'")],
     ['the owner\'s state calls an instruction withdrawable after release', (s) => s.replace("           x.instructed and not v_released", "           x.instructed")],
@@ -297,9 +303,9 @@ try {
   check(firstRow(runbookSql('preflight-0078')) === '0 | 0 | read committed', `the runbook preflight on 0072: nothing missing, nothing applied, read committed (${firstRow(runbookSql('preflight-0078'))})`);
   must(exec(['-1'], sql0078), '0078 as one transaction');
   must(exec(['-1'], sql0078), '0078 applied a second time');
-  const POST_EXPECTED = '2 | 2 | 0 | 0 | 1 | 4 | 13 | 3 | 2 | 0 | 8 | 0 | 1 | 3';
+  const POST_EXPECTED = '2 | 2 | 0 | 0 | 1 | 5 | 14 | 3 | 2 | 0 | 9 | 0 | 1 | 3';
   check(firstRow(runbookSql('postcheck-0078')) === POST_EXPECTED, `the runbook postcheck answers as documented: ${firstRow(runbookSql('postcheck-0078'))}`);
-  check(firstRow(runbookSql('preflight-0078')) === '0 | 16 | read committed', `the preflight now reports 0078 as applied (${firstRow(runbookSql('preflight-0078'))})`);
+  check(firstRow(runbookSql('preflight-0078')) === '0 | 17 | read committed', `the preflight now reports 0078 as applied (${firstRow(runbookSql('preflight-0078'))})`);
   check(others() === othersBefore, 'every routine outside 0078 and the five re-created 0072 routines is exactly as it was');
 
   // ══ positive controls ══
@@ -516,7 +522,7 @@ try {
 
   // ══ the withdrawal decides under the lock ══
   say('\n── stale withdrawal: ownership changes while the withdrawal waits for the estate lock ──');
-  const race = async (changeWhileWaiting) => {
+  const race = async (whileWaiting) => {
     const H = await new Session().init(), W = await new Session().init();
     try {
       await W.run(`select set_config('app.uid', '${DANA}', false)`); await W.run('set role authenticated');
@@ -524,9 +530,9 @@ try {
       let done = false; const pending = W.run(`select public.withdraw_after_release_file_view('${G5}')`).then((v) => { done = true; return v; });
       await sleep(1500);
       const waiting = !done && q(`select count(*) from pg_stat_activity where pid = ${W.pid} and wait_event_type = 'Lock'`) === '1';
-      if (changeWhileWaiting) await H.run(changeWhileWaiting);
+      const held = whileWaiting ? await whileWaiting(H) : null;
       await H.run('commit');
-      return { waiting, answer: await pending };
+      return { waiting, answer: await pending, held };
     } finally { H.end(); W.end(); }
   };
   check(instruct(DANA, G5, ver5()) === 'instructed', 'Dana instructs Riley on estate 5');
@@ -534,14 +540,93 @@ try {
   check(ctrl.waiting && ctrl.answer === 'withdrawn' && liveIns(G5) === '0', `positive control: a withdrawal that WAITED on the held estate lock completes once it is released (${ctrl.answer})`);
   check(instruct(DANA, G5, ver5()) === 'instructed', 'Dana instructs Riley again');
   const w0 = audits('document.after_release_withdrawn'), ended0 = q(`select count(*) from public.document_file_view_instructions where grant_id = '${G5}' and ended_at is not null`);
-  const stale = await race(`update public.estates set owner_id = '${STRANGER}' where id = '${E5}'`);
+  const stale = await race((H) => H.run(`update public.estates set owner_id = '${STRANGER}' where id = '${E5}'`));
   const nonOwner = withdraw(PRO, G5).replace(/^refused:[0-9A-Z]{5}: /, '');
   check(stale.waiting && /ERROR:\s+not_estate_owner/.test(stale.answer) && nonOwner === 'not_estate_owner',
     `★ Dana passed the pre-lock check, WAITED, and lost ownership before the lock was released: refused with the non-owner's refusal (${stale.answer.replace(/^.*ERROR:\s+/s, '').split('\n')[0]} / ${nonOwner})`);
-  check(liveIns(G5) === '1' && audits('document.after_release_withdrawn') === w0 && q(`select count(*) from public.document_file_view_instructions where grant_id = '${G5}' and ended_at is not null`) === ended0,
-    '  …and changed nothing: the instruction is still live, no ended_at written, no withdrawal audit row');
+  check(audits('document.after_release_withdrawn') === w0 && endedWhy(G5).split(',').pop() === 'owner_changed' && !endedWhy(G5).split(',').slice(Number(ended0)).includes('owner_withdrew'),
+    '  …and the withdrawal wrote nothing: no withdrawal audit row; the instruction was ended by the OWNER CHANGE itself (owner_changed), not by the stale withdrawal');
   must(psql(`update public.estates set owner_id = '${DANA}' where id = '${E5}';`), 'owner back');
-  check(withdraw(DANA, G5) === 'withdrawn', '  …once Dana owns the estate again her withdrawal works (the refusal was the ownership, nothing else)');
+  check(liveIns(G5) === '0' && withdraw(DANA, G5) === 'not_instructed', '  …changing the owner back revives nothing: no live instruction, and a withdrawal now answers not_instructed');
+
+  say('\n── stale withdrawal: the grant is re-bound to a new recipient while the withdrawal waits ──');
+  check(instruct(DANA, G5, ver5()) === 'instructed', 'Dana instructs Riley on grant G (estate 5)');
+  const w1 = audits('document.after_release_withdrawn');
+  const rebound = await race(async (H) => {
+    // Inside the lock holder's transaction: re-bind G to Sam, then give SAM a confirmed instruction (A) and
+    // a second, pending confirmation (B) on G — exactly as Dana's own session and the API would.
+    await H.run(`update public.access_grants set grantee_user_id = '${SAM}' where id = '${G5}'`);
+    await H.run(`select set_config('app.uid', '${DANA}', true)`);
+    const v = ver5();
+    const A = (await H.run(`select confirmation_id from public.begin_after_release_file_view('${E5}', '${D5}', '${SAM}', '${G5}', ${v})`)).split('\n').pop();
+    const B = (await H.run(`select confirmation_id from public.begin_after_release_file_view('${E5}', '${D5}', '${SAM}', '${G5}', ${v})`)).split('\n').pop();
+    const at = [await H.run(`select public.attest_after_release_file_view('${A}', ${lit(SHA('a'))})`), await H.run(`select public.attest_after_release_file_view('${B}', ${lit(SHA('a'))})`)];
+    const gt = await H.run(`select already_instructed from public.authorize_after_release_file_view_confirm('${A}')`);
+    const done = await H.run(`select public.complete_after_release_file_view('${A}', ${lit(SHA('a'))})`);
+    return { A, B, ok: at.join() === 't,t' && gt === 'f' && done === 'instructed' };
+  });
+  const samLive = q(`select count(*) from public.document_file_view_instructions where grant_id = '${G5}' and grantee_user_id = '${SAM}' and ended_at is null`);
+  check(rebound.held.ok && rebound.waiting && /ERROR:\s+file_view_binding_changed/.test(rebound.answer),
+    `★ Dana's withdrawal of G (asked about Riley) WAITED while G was re-bound to Sam and Sam was instructed: refused (${rebound.answer.replace(/^.*ERROR:\s+/s, '').split('\n')[0]}) — an existing 409 code`);
+  check(samLive === '1' && endedWhy(G5).split(',').pop() === 'binding_changed' && audits('document.after_release_withdrawn') === w1 && outcomeOf(rebound.held.B) === 'pending',
+    '  …and touched nothing: Sam\'s instruction is live, Riley\'s ended by the re-binding (binding_changed), no withdrawal audit, Sam\'s pending confirmation still pending');
+  check(gateRow(DANA, rebound.held.B) === 'false|true' && outcomeOf(rebound.held.B) === 'already_instructed',
+    '  …positive control: the pending confirmation is still USABLE — confirming it answers already_instructed (Sam is instructed), not file_view_confirmation_invalid');
+  check(withdraw(DANA, G5) === 'withdrawn' && q(`select count(*) from public.document_file_view_instructions where grant_id = '${G5}' and grantee_user_id = '${SAM}' and ended_reason = 'owner_withdrew'`) === '1',
+    '  …and a FRESH withdrawal, asked about the grant as it now stands, withdraws Sam\'s instruction');
+
+  // ══ consent lifetime ══
+  say('\n── consent lifetime: a death case spends pending dialogs; a rejected case does not revive them; an owner change ends instructions ──');
+  const E7 = E(7), D7 = D(7), G7R = G(21), G7S = G(22), G7I = G(23);
+  must(psql(`insert into public.estates (id, owner_id, name) values ('${E7}', '${DANA}', 'Fir Glen Estate');
+    insert into public.estate_designations (estate_id, user_id, designation_type, status, granted_by) values ('${E7}', '${EXEC}', 'executor', 'active', '${DANA}');
+    ${docRow(D7, E7, 'Insurance policy')} ${grantRow(G7R, E7, RILEY, 'beneficiary', { doc: D7 })} ${grantRow(G7S, E7, SAM, 'beneficiary', { doc: D7 })} ${grantRow(G7I, E7, IVY, 'beneficiary', { doc: D7 })}`), 'estate 7');
+  putObject(vault(E7, D7)); PATHS['v1 path (estate 7)'] = vault(E7, D7);
+  check(instruct(DANA, G7R, 1) === 'instructed', 'Dana instructs Riley (confirmed)');
+  const P1 = prepare(DANA, G7S, 1);
+  check(/^[0-9a-f-]{36}$/.test(P1) && outcomeOf(P1) === 'pending', '…and opens a dialog for Sam (prepared, not confirmed)');
+  const CASE7 = startCase(E7);
+  check(lifecycle(E7) === 'death_verification_pending' && outcomeOf(P1) === 'invalidated' && liveIns(G7R) === '1',
+    'a · the executor opens a death case through the real routine: Sam\'s pending dialog is spent (invalidated); Riley\'s confirmed instruction stays live');
+  real(ADMIN, `select public.admin_decide_death_verification_case('${CASE7}', 'reject', 'synthetic rejection')`, 'reject');
+  const g1 = gateRow(DANA, P1), c1 = complete(P1, SHA('a'));
+  check(lifecycle(E7) === 'active' && code(g1) === 'file_view_confirmation_invalid' && code(c1) === 'file_view_confirmation_invalid' && insRows(G7S) === '0',
+    `b · the case is rejected and the estate is active again — the old dialog stays dead (${code(g1)}), nothing recorded`);
+  check(instruct(DANA, G7S, 1) === 'instructed' && liveIns(G7R) === '1', 'b · positive control: a FRESH prepare + confirm for Sam succeeds; Riley\'s is still live');
+  const P2 = prepare(DANA, G7I, 1);
+  must(psql(`update public.estates set owner_id = '${STRANGER}' where id = '${E7}';`), 'owner change');
+  check(liveIns(G7R) === '0' && liveIns(G7S) === '0' && endedWhy(G7R) === 'owner_changed' && endedWhy(G7S) === 'owner_changed' && outcomeOf(P2) === 'invalidated',
+    'c · an owner change ENDS the former owner\'s instructions (owner_changed, both) and spends the pending dialog for Ivy');
+  must(psql(`update public.estates set owner_id = '${DANA}' where id = '${E7}';`), 'owner back');
+  const g2 = gateRow(DANA, P2);
+  check(liveIns(G7R) === '0' && liveIns(G7S) === '0' && stateOf(DANA, D7, G7R).split('|')[3] === 'false' && code(g2) === 'file_view_confirmation_invalid',
+    `c · changing the owner back revives neither: no live instruction, the state says not instructed, the old dialog is refused (${code(g2)})`);
+  const re = run(null, `update public.document_file_view_instructions set ended_at = null, ended_reason = null where grant_id = '${G7R}'`);
+  check(!re.ok && /after_release_instruction_ended_is_final/.test(re.err), 'c · a direct write cannot reinstate it either (ended is final)');
+  const again = prepare(DANA, G7R, 1);
+  check(/^[0-9a-f-]{36}$/.test(again) && gateRow(DANA, again) === 'true|false' && complete(again, SHA('a')) === 'instructed' && insRows(G7R) === '2' && liveIns(G7R) === '1',
+    'c · through the routines Dana gets a NEW dialog (not "already instructed") and a NEW instruction row — the ended one stays ended');
+
+  // ══ the owner journey, server side ══
+  say('\n── owner journey: the grant made through create_document_grant (the Share flow\'s routine), then prepare → confirm → release → open ──');
+  const E6 = E(6), D6 = D(6);
+  must(psql(`insert into public.estates (id, owner_id, name) values ('${E6}', '${DANA}', 'Pine Ridge Estate');
+    insert into public.estate_designations (estate_id, user_id, designation_type, status, granted_by) values ('${E6}', '${EXEC}', 'executor', 'active', '${DANA}');
+    ${docRow(D6, E6, 'Insurance policy')}`), 'estate 6');
+  putObject(vault(E6, D6)); PATHS['v1 path (estate 6)'] = vault(E6, D6);
+  const share = (who, rc) => one(DANA, `select id from public.create_document_grant('${E6}', '${who}', 'beneficiary', '${D6}', 'full_detail', ${lit(rc)})`);
+  const GJR = share(RILEY, 'after_verified_death'), GJS = share(SAM, 'after_verified_death'), GJI = share(IVY, 'immediately');
+  check([GJR, GJS, GJI].every((x) => /^[0-9a-f-]{36}$/.test(x)) && lifecycle(E6) === 'active', 'Dana shares "Insurance policy" through create_document_grant as herself: Riley and Sam full_detail after_verified_death, Ivy full_detail immediately');
+  check(q(`select count(*) from public.document_file_view_instructions where estate_id = '${E6}'`) === '0' && q(`select count(*) from public.document_file_view_instruction_confirmations where estate_id = '${E6}'`) === '0',
+    'creating the after-death grants created NO instruction and NO confirmation');
+  check(stateOf(DANA, D6, GJR) === 'false|false|true|false|false' && code(begin(DANA, GJI, 1)) === 'after_release_not_eligible',
+    'Riley\'s grant offers an instruction; Ivy\'s IMMEDIATE grant is refused for one (after_release_not_eligible)');
+  check(instruct(DANA, GJR, 1) === 'instructed', 'prepare → confirm for Riley: instructed');
+  toReleased(E6);
+  const jo = openAs(RILEY, D6);
+  check(lifecycle(E6) === 'released' && jo.shape === 'instruction:1:v1 path (estate 6)' && jo.sha === SHA('a') && release(jo.attempt, SHA('a')) === 't',
+    `d · after release Riley opens: ${jo.shape}, the approved digest, released`);
+  check(refusedOpen(SAM, D6) && sees(SAM, D6) === '1', 'd · Sam (same after-death grant, no instruction) is refused, while his details read works');
 
   say('\n── the runbook: rollback restores 0072 exactly, and 0078 applies again ──');
   const docsBefore = q(`select md5(string_agg(d::text, ',' order by d.id)) from public.documents d`), grantsBefore = q(`select md5(string_agg(g::text, ',' order by g.id)) from public.access_grants g`);

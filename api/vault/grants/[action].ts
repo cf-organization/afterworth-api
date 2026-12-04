@@ -37,7 +37,7 @@
  *                      (owner; 409 file_view_binding_changed | file_view_file_changed | after_release_not_eligible | after_release_not_living)
  *   confirm_after_release_file_view { confirmationRef } -> { result: "instructed" | "already_instructed" }
  *                      (owner; 409 as allow_file_view, with after_release_not_eligible | after_release_not_living)
- *   withdraw_after_release_file_view { grantId } -> { result: "withdrawn" | "not_instructed" }  (owner; 409 after_release_released)
+ *   withdraw_after_release_file_view { grantId } -> { result: "withdrawn" | "not_instructed" }  (owner; 409 after_release_released | file_view_binding_changed)
  * Errors (RPC SQLSTATE -> HTTP, message passed through): 42501->403, 23505->409, P0001->400,
  *   else 502. 401 auth, 400 bad body, 404 unknown action, 405 method.
  */

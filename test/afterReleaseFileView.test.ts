@@ -204,6 +204,9 @@ describe("the three instruction actions, through the route", () => {
     r.answers.withdraw_after_release_file_view = { data: null, error: { code: "P0001", message: "after_release_released" } };
     const released = await post("withdraw_after_release_file_view", { grantId: GRANT });
     expect([released.status, await released.json()]).toEqual([409, { error: "after_release_released" }]);
+    r.answers.withdraw_after_release_file_view = { data: null, error: { code: "P0001", message: "file_view_binding_changed" } };
+    const rebound = await post("withdraw_after_release_file_view", { grantId: GRANT });
+    expect([rebound.status, await rebound.json()]).toEqual([409, { error: "file_view_binding_changed" }]);
     r.answers.withdraw_after_release_file_view = { data: null, error: { code: "42501", message: "not_estate_owner" } };
     expect((await post("withdraw_after_release_file_view", { grantId: GRANT })).status).toBe(403);
     expect(r.serviceRpcs).toEqual([]);                                          // withdrawal never uses the service credential
@@ -234,8 +237,8 @@ describe("source of truth", () => {
     const body = migration.slice(migration.indexOf(LIVING));
     expect(body.length).toBeGreaterThan(20_000);                               // positive control: there IS a body to compare
     expect(living.slice(living.indexOf(LIVING)) + rest.slice(rest.indexOf(REST))).toBe(body);
-    expect(living.indexOf(REST)).toBe(-1);                                      // the process-gate file holds that one routine only
-    expect([...living.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1])).toEqual(["after_release_estate_living"]);
+    expect(living.indexOf(REST)).toBe(-1);                                      // the process-gate file holds the gate and its one trigger only
+    expect([...living.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1])).toEqual(["after_release_estate_living", "estate_lifecycle_after_release_rule"]);
   });
 
   it("the process-gate file is the ONLY 0078 text that compares a lifecycle state word", () => {
@@ -250,11 +253,11 @@ describe("source of truth", () => {
     expect("x := public.estate_lifecycle_state(d.estate_id) not in ('released')").toMatch(COMPARED);   // and the widened-opener mutant's spelling
   });
 
-  it("the runbook's routine lists name exactly the thirteen routines 0078 defines that 0072 did not", () => {
+  it("the runbook's routine lists name exactly the fourteen routines 0078 defines that 0072 did not", () => {
     const m0072 = readFileSync(new URL("../db/migrations/0072_20261201_vault_file_viewing.sql", import.meta.url), "utf8");
     const of = (src: string) => new Set([...src.matchAll(/create (?:or replace )?function public\.([a-z_]+)\(/g)].map((m) => m[1]));
     const ours = [...of(migration)].filter((f) => !of(m0072).has(f)).sort();
-    expect(ours.length).toBe(13);
+    expect(ours.length).toBe(14);
     const runbook = readFileSync(new URL("../docs/after-release-file-view.md", import.meta.url), "utf8");
     for (const marker of ["preflight-0078", "postcheck-0078"]) {
       const block = [...runbook.matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]).find((b) => b.startsWith(`-- ${marker}`)) ?? "";

@@ -114,6 +114,8 @@ replace screen names those people.
 - `200 { "result": "withdrawn" }` or `200 { "result": "not_instructed" }`
 - `409 { "error": "after_release_released" }` — after release nobody can withdraw (chosen over a
   generic not-found: the owner is the only caller who reaches this answer).
+- `409 { "error": "file_view_binding_changed" }` — the grant was re-bound to another person or document
+  while the withdrawal waited; nothing was changed. Re-read the state and ask again.
 
 ### `open_file` `{ documentId }` — unchanged contract
 
@@ -135,17 +137,24 @@ release.
 | `authorize_after_release_file_view_confirm(confirmation)` | owner |
 | `complete_after_release_file_view(confirmation, digest)` | API server connection only |
 | `withdraw_after_release_file_view(grant)` | owner |
-| `after_release_estate_living`, `after_release_qualifies`, `after_release_check_binding`, `after_release_end_ineligible`, four trigger functions | internal |
+| `after_release_estate_living`, `after_release_qualifies`, `after_release_check_binding`, `after_release_end_ineligible`, five trigger functions | internal |
 
 **Pending confirmations die with eligibility.** Every path that ends an instruction — revocation,
 lowered tier, sealing, a changed release condition, a re-bound grant, a replaced file — also spends
-(`invalidated`) every pending confirmation it covers, and so does a change of the estate's owner. A
-spent reference never completes, even if eligibility is restored before Confirm
-(`409 file_view_confirmation_invalid`); the owner opens a fresh dialog.
+(`invalidated`) every pending confirmation it covers. A spent reference never completes, even if
+eligibility is restored before Confirm (`409 file_view_confirmation_invalid`); the owner opens a fresh
+dialog.
+
+**Consent lifetime.** Opening a death case (the estate leaves `active`) spends every pending
+confirmation in the estate; confirmed instructions stay live. A rejected case returning the estate to
+active does not bring an old dialog back. A change of the estate's **owner** ENDS every live instruction
+(`owner_changed`) and spends every pending confirmation; changing the owner back revives neither.
 
 **Withdrawal decides under the lock.** `withdraw_after_release_file_view` takes the estate lock, then
 reads the grant and the caller's ownership again. A caller who stopped being the owner while waiting
-changes nothing and gets the same `not_estate_owner` refusal as any non-owner.
+changes nothing and gets the same `not_estate_owner` refusal as any non-owner. A grant re-bound to
+another person (or document) while the call waited is refused with `409 file_view_binding_changed`,
+and nothing is ended, spent or audited — the new recipient's instruction and dialogs are untouched.
 
 The two server-connection routines act only on a confirmation the owner's own session created, read
 who that was from the row, and ask again — under 0072's estate lock — whether that person is the owner
@@ -201,7 +210,7 @@ select
     where n.nspname = 'public' and p.proname in ('begin_after_release_file_view', 'attest_after_release_file_view',
       'authorize_after_release_file_view_confirm', 'complete_after_release_file_view', 'withdraw_after_release_file_view',
       'after_release_estate_living', 'after_release_qualifies', 'after_release_check_binding', 'after_release_end_ineligible',
-      'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule', 'document_file_view_instructions_guard'))
+      'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule', 'estate_lifecycle_after_release_rule', 'document_file_view_instructions_guard'))
   + (select count(*) from (values ('document_file_view_instructions'), ('document_file_view_instruction_confirmations')) as t(n)
       where to_regclass('public.' || t.n) is not null)
   + (select count(*) from information_schema.columns where table_schema = 'public'
@@ -212,7 +221,7 @@ select
 **2 · Apply** `db/migrations/0078_20261203_after_release_file_view.sql` as one transaction. If the API
 does not see the routines afterwards, `notify pgrst, 'reload schema';` is safe to run.
 
-**3 · Postcheck (read-only).** Expected: `2 | 2 | 0 | 0 | 1 | 4 | 13 | 3 | 2 | 0 | 8 | 0 | 1 | 3`.
+**3 · Postcheck (read-only).** Expected: `2 | 2 | 0 | 0 | 1 | 5 | 14 | 3 | 2 | 0 | 9 | 0 | 1 | 3`.
 
 ```sql
 -- postcheck-0078 (read-only)
@@ -222,13 +231,13 @@ with t as (
 ), f as (
   select p.oid, p.proname,
          p.proname in ('after_release_estate_living', 'after_release_qualifies', 'after_release_check_binding', 'after_release_end_ineligible',
-                       'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule',
+                       'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule', 'estate_lifecycle_after_release_rule',
                        'document_file_view_instructions_guard') as internal
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
    where n.nspname = 'public' and p.proname in ('begin_after_release_file_view', 'attest_after_release_file_view',
      'authorize_after_release_file_view_confirm', 'complete_after_release_file_view', 'withdraw_after_release_file_view',
      'after_release_estate_living', 'after_release_qualifies', 'after_release_check_binding', 'after_release_end_ineligible',
-     'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule', 'document_file_view_instructions_guard')
+     'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule', 'estate_lifecycle_after_release_rule', 'document_file_view_instructions_guard')
 )
 select
   (select count(*) from t)                                                                            as tables,
@@ -240,7 +249,7 @@ select
   (select count(*) from information_schema.columns where table_schema = 'public'
      and table_name = 'document_file_open_attempts' and column_name = 'instruction_id')                as attempt_instruction_column,
   (select count(*) from pg_trigger where not tgisinternal and tgenabled <> 'D' and tgname in
-     ('document_file_view_instructions_guard', 'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule')) as triggers,
+     ('document_file_view_instructions_guard', 'documents_after_release_rule', 'access_grants_after_release_rule', 'estates_after_release_rule', 'estate_lifecycle_after_release_rule')) as triggers,
   (select count(*) from f)                                                                            as routines,
   (select count(*) from f where not internal and has_function_privilege('authenticated', f.oid, 'execute')) as caller_authenticated,
   (select count(*) from f where has_function_privilege('service_role', f.oid, 'execute'))             as caller_service_role,
@@ -268,9 +277,11 @@ authorized by an instruction are deleted (their audit events remain). Every inst
 drop trigger if exists documents_after_release_rule on public.documents;
 drop trigger if exists access_grants_after_release_rule on public.access_grants;
 drop trigger if exists estates_after_release_rule on public.estates;
+drop trigger if exists estate_lifecycle_after_release_rule on public.estate_lifecycle;
 drop function if exists public.documents_after_release_rule();
 drop function if exists public.access_grants_after_release_rule();
 drop function if exists public.estates_after_release_rule();
+drop function if exists public.estate_lifecycle_after_release_rule();
 drop function if exists public.withdraw_after_release_file_view(uuid);
 drop function if exists public.complete_after_release_file_view(uuid, text);
 drop function if exists public.authorize_after_release_file_view_confirm(uuid);
