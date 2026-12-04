@@ -1,6 +1,8 @@
 /**
  * POST /api/vault/grants/[action]   where action ∈ {create, create_asset, revoke, approve, list, list_asset, update_asset, update_document,
- *                                                    file_view_state, prepare_file_view, allow_file_view, turn_off_file_view, open_file}
+ *                                                    file_view_state, prepare_file_view, allow_file_view, turn_off_file_view, open_file,
+ *                                                    prepare_after_release_file_view, confirm_after_release_file_view,
+ *                                                    withdraw_after_release_file_view}
  *
  * ONE serverless function serving all four document-grant routes — consolidated to fit the
  * Vercel Hobby 12-function-per-deployment cap (matches the access-requests/[action].ts
@@ -23,12 +25,19 @@
  *   list_asset  { estateId, granteeUserId }                               -> { grants: [] }  (RLS-scoped, category grants, active)
  *   update_asset    { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, category)
  *   update_document { grantId, visibilityTier }                          -> { grant }  (in-place tier edit, document)
- *   file_view_state    { documentId }                                    -> { estateId, documentId, fileVersion, grants: [{ grantId, granteeUserId, eligible, allowed }] }  (owner)
+ *   file_view_state    { documentId }                                    -> { estateId, documentId, fileVersion, grants: [{ grantId, granteeUserId, eligible, allowed,
+ *                                                                          afterRelease: { eligible, instructed, withdrawable } }] }  (owner)
  *   prepare_file_view  { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result: "ready", confirmationRef, expiresAt, fileVersion } | { result: "already_allowed", fileVersion }
  *                      (owner; BEFORE the dialog: the server reads and digests the file; 409 file_view_binding_changed | file_view_file_changed | file_view_not_eligible)
  *   allow_file_view    { confirmationRef } -> { result }  (owner; 409 file_view_confirmation_invalid | file_view_content_changed | file_view_binding_changed | file_view_file_changed | file_view_not_eligible)
  *   turn_off_file_view { grantId }                                       -> { result }  (owner)
  *   open_file          { documentId }                                    -> the file's bytes, or 404 file_not_available (no reason given)
+ *   prepare_after_release_file_view { estateId, documentId, granteeUserId, grantId, fileVersion }
+ *                      -> { result: "ready", confirmationRef, expiresAt, fileVersion } | { result: "already_instructed", fileVersion }
+ *                      (owner; 409 file_view_binding_changed | file_view_file_changed | after_release_not_eligible | after_release_not_living)
+ *   confirm_after_release_file_view { confirmationRef } -> { result: "instructed" | "already_instructed" }
+ *                      (owner; 409 as allow_file_view, with after_release_not_eligible | after_release_not_living)
+ *   withdraw_after_release_file_view { grantId } -> { result: "withdrawn" | "not_instructed" }  (owner; 409 after_release_released | file_view_binding_changed)
  * Errors (RPC SQLSTATE -> HTTP, message passed through): 42501->403, 23505->409, P0001->400,
  *   else 502. 401 auth, 400 bad body, 404 unknown action, 405 method.
  */
@@ -41,6 +50,7 @@ import { type GrantRow, toGrantWire, grantRpcErrorResponse } from "../../../lib/
 import {
   ATTESTING_ROUTINES, type FileViewingDeps, allowDocumentFileView, openDocumentFile, prepareDocumentFileView,
   readFileViewState, turnOffDocumentFileView,
+  confirmAfterReleaseFileView, prepareAfterReleaseFileView, withdrawAfterReleaseFileView,
 } from "../../../lib/vault/fileViewing.js";
 
 const DOCUMENTS_BUCKET = "documents";
@@ -111,6 +121,8 @@ const ACTIONS = new Set([
   // Vault file viewing (migration 0072). They live in this function because the deployment is at the
   // Hobby 12-function ceiling; all five are thin calls into lib/vault/fileViewing.ts.
   "file_view_state", "prepare_file_view", "allow_file_view", "turn_off_file_view", "open_file",
+  // The owner's advance instruction (migration 0078), in the same function for the same reason.
+  "prepare_after_release_file_view", "confirm_after_release_file_view", "withdraw_after_release_file_view",
 ]);
 const ROLES = new Set(["beneficiary", "professional_delegate"]);
 const TIERS = new Set([
@@ -250,6 +262,27 @@ export async function POST(req: Request): Promise<Response> {
     const confirmationRef = typeof o.confirmationRef === "string" ? o.confirmationRef.trim().toLowerCase() : "";
     if (!UUID_RE.test(confirmationRef)) return errorResponse(400, "invalid_request");
     return allowDocumentFileView(fileViewingDeps(user.jwt), confirmationRef);
+  }
+  if (action === "prepare_after_release_file_view") {
+    //   { estateId, documentId, granteeUserId, grantId, fileVersion } -> { result: "ready", confirmationRef, expiresAt, fileVersion }
+    //   BEFORE the owner's dialog, exactly like prepare_file_view. ALL FIVE are required.
+    const id = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+    const estateId = id(o.estateId), documentId = id(o.documentId), granteeUserId = id(o.granteeUserId), grantId = id(o.grantId);
+    const fileVersion = typeof o.fileVersion === "number" && Number.isInteger(o.fileVersion) && o.fileVersion >= 1 ? o.fileVersion : null;
+    if (![estateId, documentId, granteeUserId, grantId].every((v) => UUID_RE.test(v)) || fileVersion === null) return errorResponse(400, "invalid_request");
+    return prepareAfterReleaseFileView(fileViewingDeps(user.jwt), { estateId, documentId, granteeUserId, grantId, fileVersion });
+  }
+  if (action === "confirm_after_release_file_view") {
+    //   { confirmationRef } -> { result: "instructed" | "already_instructed" }
+    const confirmationRef = typeof o.confirmationRef === "string" ? o.confirmationRef.trim().toLowerCase() : "";
+    if (!UUID_RE.test(confirmationRef)) return errorResponse(400, "invalid_request");
+    return confirmAfterReleaseFileView(fileViewingDeps(user.jwt), confirmationRef);
+  }
+  if (action === "withdraw_after_release_file_view") {
+    //   { grantId } -> { result: "withdrawn" | "not_instructed" }   (409 after_release_released)
+    const grantId = typeof o.grantId === "string" ? o.grantId.trim() : "";
+    if (!UUID_RE.test(grantId)) return errorResponse(400, "invalid_request");
+    return withdrawAfterReleaseFileView(fileViewingDeps(user.jwt), grantId);
   }
   if (action === "turn_off_file_view") {
     //   { grantId } -> { result: "turned_off" | "already_off" }
