@@ -13,6 +13,14 @@
 --     ("NO versioning"), and evidence references the document, not its bytes.
 --   · This table carries one kind of evidence. Claim and lead evidence live in their own tables.
 --
+-- ★ OPEN PRODUCT QUESTION — NOT DECIDED BY THIS FILE, AND NOT FOR ROLLOUT UNTIL IT IS. Because a receipt
+-- names the document and not its bytes, an owner who replaces the file (allowed while it is attached)
+-- leaves the receipt — and any review outcome on it — pointing at the NEW file; the reviewer's case
+-- file does not change and offers no way to read the file. Under this identity a resubmission of the
+-- replaced document returns that already-reviewed receipt (before 0079 it created a second, unreviewed
+-- one). Executed in scripts/verifyEvidenceReplacement.mjs; the choices are in
+-- docs/death-evidence-attach-identity.md.
+--
 -- ★ WHAT A REPEAT DOES. It passes every gate a first send passes (caller, designee, OPEN request,
 -- document in estate) and then returns the existing receipt's id. It writes no row and no audit
 -- event, and the original submitter, time and review state are untouched.

@@ -95,4 +95,13 @@ describe("0079 artifacts", () => {
     expect(b).toContain(block(read(SOURCE), ...ATTACH));
     expect(b).toContain("create or replace function public.death_evidence_attach_contract");
   });
+
+  it("the open replacement question stays stated until it is decided (do not drop it silently)", () => {
+    // A receipt names the document, not its bytes; a replace carries an earlier review outcome to new
+    // bytes (scripts/verifyEvidenceReplacement.mjs). Removing this marker is a product decision.
+    const mig = read(MIGRATION);
+    expect(mig).toContain("OPEN PRODUCT QUESTION — NOT DECIDED BY THIS FILE, AND NOT FOR ROLLOUT UNTIL IT IS.");
+    expect(read("docs/death-evidence-attach-identity.md")).toContain("Not for rollout until the replacement question below is decided.");
+    expect(fs.existsSync(path.join(ROOT, "scripts/verifyEvidenceReplacement.mjs"))).toBe(true);
+  });
 });

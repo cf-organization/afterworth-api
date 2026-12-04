@@ -225,6 +225,12 @@ grant  execute on function public.initiate_death_verification_case(uuid) to auth
 -- EXISTING receipt's id. It writes no row and no audit event, and it leaves the original submitter,
 -- time and review state untouched. That is what makes a retry after an unanswered send safe.
 --
+-- ★ OPEN PRODUCT QUESTION — NOT DECIDED HERE. Because a receipt names the document and not its bytes,
+-- an owner's replace keeps the receipt and its review outcome pointing at the NEW file, and under this
+-- identity a resubmission returns that already-reviewed receipt. The reviewer has no path to the file
+-- and nothing in the case file changes. Executed: scripts/verifyEvidenceReplacement.mjs. Not for
+-- rollout until that is decided — see docs/death-evidence-attach-identity.md.
+--
 -- ★ ATOMIC, NOT CHECK-THEN-INSERT. Identity is the unique index
 -- `death_verification_evidence_case_document_key`. Two concurrent calls race on the index: one inserts,
 -- the other waits for it to commit and then finds its row. The audit event is written only by the call

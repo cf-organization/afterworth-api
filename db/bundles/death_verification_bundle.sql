@@ -1029,6 +1029,12 @@ grant  execute on function public.initiate_death_verification_case(uuid) to auth
 -- EXISTING receipt's id. It writes no row and no audit event, and it leaves the original submitter,
 -- time and review state untouched. That is what makes a retry after an unanswered send safe.
 --
+-- ★ OPEN PRODUCT QUESTION — NOT DECIDED HERE. Because a receipt names the document and not its bytes,
+-- an owner's replace keeps the receipt and its review outcome pointing at the NEW file, and under this
+-- identity a resubmission returns that already-reviewed receipt. The reviewer has no path to the file
+-- and nothing in the case file changes. Executed: scripts/verifyEvidenceReplacement.mjs. Not for
+-- rollout until that is decided — see docs/death-evidence-attach-identity.md.
+--
 -- ★ ATOMIC, NOT CHECK-THEN-INSERT. Identity is the unique index
 -- `death_verification_evidence_case_document_key`. Two concurrent calls race on the index: one inserts,
 -- the other waits for it to commit and then finds its row. The audit event is written only by the call
@@ -3133,6 +3139,14 @@ comment on function public.owner_notice_release_readiness_census() is
 --   · A Vault document has no versions. `replace_vault_document` swaps the bytes under the same id
 --     ("NO versioning"), and evidence references the document, not its bytes.
 --   · This table carries one kind of evidence. Claim and lead evidence live in their own tables.
+--
+-- ★ OPEN PRODUCT QUESTION — NOT DECIDED BY THIS FILE, AND NOT FOR ROLLOUT UNTIL IT IS. Because a receipt
+-- names the document and not its bytes, an owner who replaces the file (allowed while it is attached)
+-- leaves the receipt — and any review outcome on it — pointing at the NEW file; the reviewer's case
+-- file does not change and offers no way to read the file. Under this identity a resubmission of the
+-- replaced document returns that already-reviewed receipt (before 0079 it created a second, unreviewed
+-- one). Executed in scripts/verifyEvidenceReplacement.mjs; the choices are in
+-- docs/death-evidence-attach-identity.md.
 --
 -- ★ WHAT A REPEAT DOES. It passes every gate a first send passes (caller, designee, OPEN request,
 -- document in estate) and then returns the existing receipt's id. It writes no row and no audit
