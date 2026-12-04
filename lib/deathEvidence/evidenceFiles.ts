@@ -30,6 +30,8 @@ export const EVIDENCE_BUCKET = "death-evidence";
 
 export const EVIDENCE_ATTESTING_ROUTINES = [
   "complete_death_evidence_submission", "abandon_death_evidence_submission", "complete_death_evidence_file_open",
+  // Removal of evidence copies (evidenceRemoval.ts): the gate and the outcome record, never a claim.
+  "authorize_death_evidence_removal", "record_death_evidence_removal",
 ] as const;
 export type EvidenceAttestingRoutine = (typeof EVIDENCE_ATTESTING_ROUTINES)[number];
 
@@ -44,8 +46,8 @@ export interface EvidenceFileDeps {
   openEvidenceObject: (name: string, signal: AbortSignal) => Promise<StoredObjectStream | null>;
   /** Writes a NEW evidence copy; never overwrites. false = not written. */
   putEvidenceObject: (name: string, bytes: Uint8Array, mimeType: string) => Promise<boolean>;
-  /** Removes a copy this process wrote that no receipt binds. */
-  removeEvidenceObject: (name: string) => Promise<void>;
+  /** Removes ONE copy a routine named. true = storage accepted the removal. */
+  removeEvidenceObject: (name: string) => Promise<boolean>;
   sha256Hex: (bytes: Uint8Array) => Promise<string>;
   log?: (message: string) => void;
   readTimeoutMs?: number;

@@ -12,11 +12,17 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const STUB = new URL('./rateLimitStub.mjs', import.meta.url).href;
+const FAULT = new URL('./faultEvidenceWiring.mjs', import.meta.url).href;
 
 export async function resolve(specifier, context, next) {
   if (context.parentURL?.startsWith('file:') && (specifier.startsWith('./') || specifier.startsWith('../')) && specifier.endsWith('.js')) {
     const target = new URL(specifier, context.parentURL);
     if (target.pathname.endsWith('/lib/rateLimit.js')) return { url: STUB, shortCircuit: true };
+    // Fault injection for the interruption demonstration: the route's wiring is wrapped so the process
+    // DIES at a named step. Only when AW_LOCAL_FAULT is set (scripts/lib/localApiChild.mjs).
+    if (process.env.AW_LOCAL_FAULT && target.pathname.endsWith('/lib/deathEvidence/wiring.js') && !context.parentURL.endsWith('/faultEvidenceWiring.mjs')) {
+      return { url: FAULT, shortCircuit: true };
+    }
     const ts = fileURLToPath(target).replace(/\.js$/, '.ts');
     if (existsSync(ts)) return { url: pathToFileURL(ts).href, shortCircuit: true };
   }

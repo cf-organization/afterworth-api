@@ -110,7 +110,7 @@ function fakeDeps(over: Partial<{ rpc: Record<string, unknown>; service: Record<
     openVaultObject: async () => { calls.vaultReads++; return over.vault === null ? null : stream(over.vault ?? A); },
     openEvidenceObject: async () => (over.copy === null ? null : stream(over.copy ?? A)),
     putEvidenceObject: async (name) => { calls.put.push(name); return over.put ?? true; },
-    removeEvidenceObject: async (name) => { calls.removed.push(name); },
+    removeEvidenceObject: async (name) => { calls.removed.push(name); return true; },
     sha256Hex: async (b) => sha(b),
     readTimeoutMs: 2000,
   };
@@ -288,6 +288,10 @@ describe("productionEvidenceFileDeps (the real default)", () => {
     const reg = read("lib/rateLimit.ts");
     expect(reg).toMatch(/^\s*vault_grants_submit_death_evidence:\s*\{/m);
     expect(reg).toMatch(/^\s*claims_view_death_evidence:\s*\{/m);
-    expect(read("api/claims/[action].ts")).toMatch(/"view_death_evidence"\]\);/);
+    expect(reg).toMatch(/^\s*claims_sweep_death_evidence_orphans:\s*\{/m);
+    expect(reg).toMatch(/^\s*claims_purge_death_evidence_case:\s*\{/m);
+    const actions = (read("api/claims/[action].ts").match(/const ACTIONS = new Set\(\[([\s\S]*?)\]\);/) ?? [])[1] ?? "";
+    expect(actions.length).toBeGreaterThan(0); // the scanner found the set before asserting its members
+    for (const a of ["view_death_evidence", "sweep_death_evidence_orphans", "purge_death_evidence_case"]) expect(actions).toContain(`"${a}"`);
   });
 });

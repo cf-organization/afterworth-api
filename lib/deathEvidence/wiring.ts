@@ -3,7 +3,7 @@
  * storage endpoints are bound. Used by `api/vault/grants/[action].ts` (submit_death_evidence) and
  * `api/claims/[action].ts` (view_death_evidence).
  *
- * The service credential is used for exactly two things: the three ATTESTING routines (a closed list,
+ * The service credential is used for exactly two things: the ATTESTING routines (a closed list,
  * enforced here as well as by the type) and object reads/writes of paths a caller-run routine named.
  */
 import { createClient } from "@supabase/supabase-js";
@@ -77,13 +77,14 @@ export function productionEvidenceFileDeps(jwt: string): EvidenceFileDeps {
     },
     removeEvidenceObject: async (name) => {
       const c = config();
-      if (!c) return;
+      if (!c) return false;
       const res = await fetch(`${c.url}/storage/v1/object/${EVIDENCE_BUCKET}`, {
         method: "DELETE", redirect: "error", cache: "no-store",
         headers: { Authorization: `Bearer ${c.key}`, apikey: c.key, "Content-Type": "application/json" },
         body: JSON.stringify({ prefixes: [name] }),
       });
       await res.body?.cancel().catch(() => undefined);
+      return res.ok;
     },
     sha256Hex: async (bytes) => {
       const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);

@@ -161,7 +161,8 @@ create table if not exists public.death_evidence_submissions (
   submitted_by      uuid not null references auth.users(id),
   created_at        timestamptz not null default clock_timestamp(),
   expires_at        timestamptz not null default clock_timestamp() + interval '10 minutes',
-  state             text not null default 'pending' check (state in ('pending', 'bound', 'joined', 'refused')),
+  -- 'expired': never completed; closed by the orphan sweep (its copy, if any, is then removable).
+  state             text not null default 'pending' check (state in ('pending', 'bound', 'joined', 'refused', 'expired')),
   refusal           text,
   evidence_id       uuid references public.death_verification_evidence(id) on delete set null,
   completed_at      timestamptz,
@@ -357,6 +358,8 @@ begin
     v_why := 'invalid';
   elsif not exists (select 1 from storage.objects o where o.bucket_id = 'death-evidence' and o.name = v_object) then
     v_why := 'copy_missing';
+  elsif exists (select 1 from public.death_evidence_object_removals r where r.evidence_object = v_object) then
+    v_why := 'copy_claimed';                      -- claimed for removal: never bound (defensive; see the sweep)
   end if;
 
   if v_why is null then
@@ -605,6 +608,31 @@ end $function$;
 revoke execute on function public.complete_death_evidence_file_open(uuid, text, bigint) from public, anon, authenticated;
 grant  execute on function public.complete_death_evidence_file_open(uuid, text, bigint) to service_role;
 
+-- ── death_evidence_verified_by(evidence, reviewer) → boolean                         [INTERNAL] ──
+-- THE acceptance precondition about the bytes. True only when this reviewer has a VERIFIED open of this
+-- receipt that completed AFTER every failed check of it (by anyone). So:
+--   · another reviewer's open never counts for you;
+--   · a verified open of yours from BEFORE a failed check does not count: after any mismatch or missing
+--     result, the deciding reviewer must successfully reopen this exact receipt;
+--   · a failure after your verified open withdraws it.
+-- Implies the latest completed check is 'verified'. Reads committed rows only; called under the receipt's
+-- row lock by admin_review_death_evidence.
+create or replace function public.death_evidence_verified_by(p_evidence uuid, p_reviewer uuid)
+ returns boolean
+ language sql
+ stable
+ security definer
+ set search_path to 'public'
+as $function$
+  select p_reviewer is not null and exists (
+    select 1 from public.death_evidence_file_opens o
+     where o.evidence_id = p_evidence and o.opened_by = p_reviewer and o.outcome = 'verified'
+       and o.completed_at > coalesce((select max(f.completed_at) from public.death_evidence_file_opens f
+                                       where f.evidence_id = p_evidence and f.outcome in ('mismatch', 'missing')),
+                                     '-infinity'::timestamptz));
+$function$;
+revoke execute on function public.death_evidence_verified_by(uuid, uuid) from public, anon, authenticated, service_role;
+
 -- ── admin_death_evidence_files(case) → jsonb                             [admin, AAL2 + fresh] ──
 -- The file facts per receipt, for the case screen. Separate from admin_get_death_verification_case so
 -- the existing console's decoder is untouched.
@@ -635,9 +663,8 @@ begin
                               from public.death_evidence_file_opens o
                              where o.evidence_id = e.id and o.completed_at is not null
                              order by o.completed_at desc, o.id desc limit 1),
-             'opened_verified_by_me', exists (select 1 from public.death_evidence_file_opens o
-                                               where o.evidence_id = e.id and o.opened_by = v_uid
-                                                 and o.outcome = 'verified'))
+             -- The acceptance precondition, exactly as admin_review_death_evidence applies it.
+             'opened_verified_by_me', public.death_evidence_verified_by(e.id, v_uid))
            order by e.submitted_at, e.id)
       from public.death_verification_evidence e where e.case_id = p_case), '[]'::jsonb);
 end $function$;
@@ -646,9 +673,9 @@ grant  execute on function public.admin_death_evidence_files(uuid) to authentica
 
 -- ── admin_review_death_evidence — acceptance now requires the verified bytes ──────────────────────
 -- Unchanged: the gate, the vocabulary, the idempotent replay, the one-way move out of 'received', the
--- audit. New, for 'reviewed_accepted' only: the receipt must be bound, the latest completed check of its
--- bytes (by anyone) must be 'verified', and THIS reviewer must have opened and verified them. Rejecting
--- needs none of that. An outcome already recorded is never touched.
+-- audit. New, for 'reviewed_accepted' only: the receipt must be bound, and THIS reviewer must hold a
+-- verified open of it newer than every failed check (death_evidence_verified_by). Rejecting needs none of
+-- that. An outcome already recorded is never touched — a later failed check does not reopen it.
 create or replace function public.admin_review_death_evidence(
   p_evidence uuid,
   p_outcome  text,
@@ -665,7 +692,6 @@ declare
   v_estate  uuid;
   v_status  text;
   v_object  text;
-  v_last    text;
 begin
   perform public.admin_require_gate();
   v_uid := auth.uid();
@@ -694,12 +720,7 @@ begin
     if v_object is null then
       raise exception 'evidence_file_unbound' using errcode = 'P0001';
     end if;
-    select o.outcome into v_last from public.death_evidence_file_opens o
-     where o.evidence_id = p_evidence and o.completed_at is not null
-     order by o.completed_at desc, o.id desc limit 1;
-    if v_last is distinct from 'verified' or not exists (
-        select 1 from public.death_evidence_file_opens o
-         where o.evidence_id = p_evidence and o.opened_by = v_uid and o.outcome = 'verified') then
+    if not public.death_evidence_verified_by(p_evidence, v_uid) then
       raise exception 'evidence_file_not_verified' using errcode = 'P0001';
     end if;
   end if;
@@ -717,3 +738,376 @@ begin
 end $function$;
 revoke execute on function public.admin_review_death_evidence(uuid, text, text) from public, anon;
 grant  execute on function public.admin_review_death_evidence(uuid, text, text) to authenticated;
+
+-- ════════════════════════════════════════════════════════════════════════════════════════════════
+-- STORAGE LIFECYCLE OF EVIDENCE COPIES
+--
+-- ★ RETENTION IS UNCHANGED: a bound copy is kept for as long as its receipt exists. Nothing here
+--   schedules, ages out or drains anything. Removal happens only when an administrator asks for it,
+--   through one of two doors, and only for objects that can never be (or can no longer be) a receipt's
+--   bytes:
+--     · claim_death_evidence_orphans — copies no receipt points at: an attempt that never completed
+--       (the API died between writing the copy and binding it), a refused or joined attempt whose copy
+--       the API failed to remove, or a stray object with no attempt at all.
+--     · begin/finish_death_evidence_case_purge — every copy of ONE case that is no longer open, before
+--       the case itself is deleted.
+-- ★ THE 0070 DISCIPLINE, FOR THE OTHER BUCKET. Claim first (a row in death_evidence_object_removals,
+--   under the object's lock), then a service-only gate that re-checks under the same lock and answers
+--   removable / not, then the storage remove, then a service-only record of the outcome. A claimed object
+--   can never be bound (complete_death_evidence_submission refuses it), and an object a receipt points at
+--   is never released except inside that receipt's own case purge.
+-- ★ EXISTING PAUSES ARE OBEYED, NOT CHANGED. Pausing guarded deletion revokes the 0070 gate
+--   (`authorize_storage_removal`) from service_role (docs/live-file-protection.md). While that gate is not
+--   executable by service_role — or 0070 is absent — these doors claim nothing and release nothing
+--   (`deletion_paused`). This file grants and revokes nothing on any 0070 object.
+-- ★ A CASE CANNOT STRAND COPIES. Deleting a case (directly, or by its estate's cascade) is refused while
+--   any object remains under its prefix in the evidence bucket, and deleting a bound receipt is refused
+--   while its copy exists. The case purge removes them first, then deletes the case.
+-- ════════════════════════════════════════════════════════════════════════════════════════════════
+
+create table if not exists public.death_evidence_object_removals (
+  evidence_object text primary key,
+  reason          text not null check (reason in ('unfinished_submission', 'abandoned_copy', 'unreferenced', 'case_purge')),
+  case_id         uuid,                          -- no foreign key: this record outlives the case
+  submission_id   uuid,
+  claimed_by      uuid not null,
+  claimed_at      timestamptz not null default clock_timestamp(),
+  status          text not null default 'pending' check (status in ('pending', 'removed', 'failed')),
+  attempts        integer not null default 0,
+  last_error      text,
+  removed_at      timestamptz
+);
+alter table public.death_evidence_object_removals enable row level security;
+revoke all on public.death_evidence_object_removals from public, anon, authenticated, service_role;
+
+create table if not exists public.death_evidence_case_purges (
+  case_id       uuid primary key,                -- no foreign key: this record outlives the case
+  estate_id     uuid not null,
+  requested_by  uuid not null,
+  reason        text not null check (length(btrim(reason)) between 3 and 500),
+  requested_at  timestamptz not null default clock_timestamp(),
+  state         text not null default 'pending' check (state in ('pending', 'complete')),
+  completed_at  timestamptz
+);
+alter table public.death_evidence_case_purges enable row level security;
+revoke all on public.death_evidence_case_purges from public, anon, authenticated, service_role;
+
+-- ── death_evidence_removal_paused() → boolean                                         [INTERNAL] ──
+create or replace function public.death_evidence_removal_paused()
+ returns boolean
+ language sql
+ stable
+ security definer
+ set search_path to 'public'
+as $function$
+  select to_regprocedure('public.authorize_storage_removal(text[])') is null
+      or not has_function_privilege('service_role', 'public.authorize_storage_removal(text[])', 'EXECUTE');
+$function$;
+revoke execute on function public.death_evidence_removal_paused() from public, anon, authenticated, service_role;
+
+-- ── death_evidence_object_lock(name)                                                  [INTERNAL] ──
+create or replace function public.death_evidence_object_lock(p_object text)
+ returns void
+ language plpgsql
+ security definer
+ set search_path to 'public'
+as $function$
+begin
+  perform pg_advisory_xact_lock(hashtextextended('aw:death-evidence-bucket:' || coalesce(p_object, ''), 0));
+end $function$;
+revoke execute on function public.death_evidence_object_lock(text) from public, anon, authenticated, service_role;
+
+-- ── claim_death_evidence_orphans(grace_minutes, max) → (evidence_object, reason)  [admin, AAL2] ──
+-- The only way an unbound copy is ever selected for removal. Three kinds, all older than the grace:
+--   unfinished_submission  an attempt still 'pending' past its expiry. It is CLOSED here ('expired'),
+--                          under its row lock and with SKIP LOCKED, so an attempt that is completing
+--                          right now is left alone, and one closed here can never complete afterwards.
+--   abandoned_copy         a 'refused' / 'joined' / 'expired' attempt whose copy is still stored.
+--   unreferenced           an object under cases/ with no attempt and no receipt at all.
+-- An object any receipt points at is never selected. Returns every claim not yet removed (retries).
+create or replace function public.claim_death_evidence_orphans(p_grace_minutes integer default 60, p_max integer default 100)
+ returns table (evidence_object text, reason text)
+ language plpgsql
+ volatile
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  v_uid   uuid;
+  v_grace interval := make_interval(mins => greatest(coalesce(p_grace_minutes, 60), 0));
+  v_max   integer  := least(greatest(coalesce(p_max, 100), 1), 100);
+  s        record;
+  v_obj    text;
+  v_sub    uuid;
+  v_case   uuid;
+  v_reason text;
+  v_n      integer := 0;
+begin
+  perform public.admin_require_gate();
+  v_uid := auth.uid();
+  if public.death_evidence_removal_paused() then
+    raise exception 'deletion_paused' using errcode = 'P0001';
+  end if;
+
+  -- 1 · unfinished attempts: close them first, so they can never bind.
+  for s in
+    select x.id, x.case_id from public.death_evidence_submissions x
+     where x.state = 'pending' and x.expires_at < clock_timestamp() - v_grace
+     order by x.created_at limit v_max
+     for update skip locked
+  loop
+    update public.death_evidence_submissions
+       set state = 'expired', refusal = 'unfinished', completed_at = clock_timestamp() where id = s.id;
+  end loop;
+
+  -- 2 · copies of attempts that are finished but not bound, and objects with no attempt at all.
+  for v_obj, v_sub, v_case, v_reason in
+    select o.name, sub.id, sub.case_id,
+           case when sub.id is null then 'unreferenced'
+                when sub.refusal = 'unfinished' then 'unfinished_submission'
+                else 'abandoned_copy' end
+      from storage.objects o
+      left join public.death_evidence_submissions sub on o.name = format('cases/%s/%s', sub.case_id, sub.id)
+     where o.bucket_id = 'death-evidence'
+       and o.created_at < clock_timestamp() - v_grace
+       and not exists (select 1 from public.death_verification_evidence e where e.evidence_object = o.name)
+       and (sub.id is null or sub.state in ('refused', 'joined', 'expired'))
+       and not exists (select 1 from public.death_evidence_object_removals r where r.evidence_object = o.name)
+     order by o.name limit v_max
+  loop
+    perform public.death_evidence_object_lock(v_obj);
+    -- Re-check under the lock: bound since it was listed → not an orphan.
+    continue when exists (select 1 from public.death_verification_evidence e where e.evidence_object = v_obj);
+    insert into public.death_evidence_object_removals (evidence_object, reason, case_id, submission_id, claimed_by)
+    values (v_obj, v_reason, v_case, v_sub, v_uid)
+    on conflict on constraint death_evidence_object_removals_pkey do nothing;
+    v_n := v_n + 1;
+  end loop;
+
+  if v_n > 0 then
+    insert into public.audit_logs (actor_id, estate_id, action, target_table, target_id, metadata, source)
+    values (v_uid, null, 'death_case.evidence_orphans_claimed', 'death_evidence_object_removals', null,
+            jsonb_build_object('severity', 'medium', 'claimed', v_n, 'grace_minutes', extract(epoch from v_grace) / 60),
+            'admin');
+  end if;
+  return query
+    select r.evidence_object, r.reason from public.death_evidence_object_removals r
+     where r.status <> 'removed' and r.reason <> 'case_purge'
+     order by r.evidence_object limit v_max;
+end $function$;
+revoke execute on function public.claim_death_evidence_orphans(integer, integer) from public, anon, service_role;
+grant  execute on function public.claim_death_evidence_orphans(integer, integer) to authenticated;
+
+-- ── authorize_death_evidence_removal(objects) → (evidence_object, removable, reason)  [service_role] ──
+-- THE gate in front of the remover, for this bucket. removable only when, under the object's lock:
+--   the removal door is not paused · the object is claimed and not yet removed · no attempt that could
+--   still bind it is pending and unexpired · and no receipt points at it — unless the claim is that
+--   receipt's own case purge.
+create or replace function public.authorize_death_evidence_removal(p_objects text[])
+ returns table (evidence_object text, removable boolean, reason text)
+ language plpgsql
+ volatile
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  v_obj    text;
+  r        public.death_evidence_object_removals%rowtype;
+  v_paused boolean := public.death_evidence_removal_paused();
+begin
+  for v_obj in select distinct o from unnest(coalesce(p_objects, '{}'::text[])) t(o) where o is not null and o <> '' order by o loop
+    evidence_object := v_obj;
+    if v_paused then
+      removable := false; reason := 'paused'; return next; continue;
+    end if;
+    perform public.death_evidence_object_lock(v_obj);
+    select * into r from public.death_evidence_object_removals x where x.evidence_object = v_obj;
+    if not found or r.status = 'removed' then
+      removable := false; reason := 'not_claimed';
+    elsif exists (select 1 from public.death_evidence_submissions sub
+                   where format('cases/%s/%s', sub.case_id, sub.id) = v_obj
+                     and sub.state = 'pending' and sub.expires_at > clock_timestamp()) then
+      removable := false; reason := 'in_flight';
+    elsif exists (select 1 from public.death_verification_evidence e where e.evidence_object = v_obj)
+          and not (r.reason = 'case_purge' and exists (
+                     select 1 from public.death_verification_evidence e
+                       join public.death_evidence_case_purges p on p.case_id = e.case_id and p.state = 'pending'
+                      where e.evidence_object = v_obj and e.case_id = r.case_id)) then
+      removable := false; reason := 'live';
+    else
+      removable := true; reason := null;
+    end if;
+    return next;
+  end loop;
+end $function$;
+revoke execute on function public.authorize_death_evidence_removal(text[]) from public, anon, authenticated;
+grant  execute on function public.authorize_death_evidence_removal(text[]) to service_role;
+
+-- ── record_death_evidence_removal(object, removed, error) → text                   [service_role] ──
+-- ATTESTING. 'removed' is recorded only if the object is really gone from storage.objects.
+create or replace function public.record_death_evidence_removal(p_object text, p_removed boolean, p_error text default null)
+ returns text
+ language plpgsql
+ volatile
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  r public.death_evidence_object_removals%rowtype;
+begin
+  perform public.death_evidence_object_lock(p_object);
+  select * into r from public.death_evidence_object_removals x where x.evidence_object = p_object for update;
+  if not found then
+    return 'not_claimed';
+  end if;
+  if r.status = 'removed' then
+    return 'already_removed';
+  end if;
+  if p_removed and not exists (select 1 from storage.objects o where o.bucket_id = 'death-evidence' and o.name = p_object) then
+    update public.death_evidence_object_removals
+       set status = 'removed', attempts = attempts + 1, removed_at = clock_timestamp(), last_error = null
+     where evidence_object = p_object;
+    return 'recorded';
+  end if;
+  update public.death_evidence_object_removals
+     set status = 'failed', attempts = attempts + 1,
+         last_error = left(coalesce(p_error, case when p_removed then 'still_present' else 'remove_failed' end), 120)
+   where evidence_object = p_object;
+  return 'failed';
+end $function$;
+revoke execute on function public.record_death_evidence_removal(text, boolean, text) from public, anon, authenticated;
+grant  execute on function public.record_death_evidence_removal(text, boolean, text) to service_role;
+
+-- ── begin_death_evidence_case_purge(case, reason) → (evidence_object)             [admin, AAL2] ──
+-- Claims EVERY object under the case's prefix (bound copies and leftovers alike) for removal, so the
+-- case can then be deleted without stranding anything. Refused for an OPEN request. Idempotent: a
+-- retry returns whatever is not yet removed.
+create or replace function public.begin_death_evidence_case_purge(p_case uuid, p_reason text)
+ returns table (evidence_object text)
+ language plpgsql
+ volatile
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  v_uid    uuid;
+  v_status text;
+  v_estate uuid;
+  v_obj    text;
+begin
+  perform public.admin_require_gate();
+  v_uid := auth.uid();
+  if public.death_evidence_removal_paused() then
+    raise exception 'deletion_paused' using errcode = 'P0001';
+  end if;
+  select c.status, c.estate_id into v_status, v_estate from public.death_verification_cases c where c.id = p_case for update;
+  if v_status is null then
+    raise exception 'case_not_found' using errcode = 'P0002';
+  end if;
+  if v_status = 'open' then
+    raise exception 'case_still_open' using errcode = 'P0001';
+  end if;
+  if p_reason is null or length(btrim(p_reason)) < 3 then
+    raise exception 'purge_reason_required' using errcode = 'P0001';
+  end if;
+  -- A closed case can never bind another copy (complete refuses `case_not_open` under this same row
+  -- lock), so its pending attempts are closed now rather than left looking in flight until they expire.
+  -- SKIP LOCKED: an attempt mid-complete is waiting on this case row and will refuse itself.
+  update public.death_evidence_submissions
+     set state = 'refused', refusal = 'case_not_open', completed_at = clock_timestamp()
+   where id in (select s.id from public.death_evidence_submissions s
+                 where s.case_id = p_case and s.state = 'pending' for update skip locked);
+  insert into public.death_evidence_case_purges (case_id, estate_id, requested_by, reason)
+  values (p_case, v_estate, v_uid, btrim(p_reason))
+  on conflict (case_id) do nothing;
+  for v_obj in
+    select o.name from storage.objects o
+     where o.bucket_id = 'death-evidence' and o.name like format('cases/%s/%%', p_case)
+     order by o.name
+  loop
+    perform public.death_evidence_object_lock(v_obj);
+    insert into public.death_evidence_object_removals (evidence_object, reason, case_id, claimed_by)
+    values (v_obj, 'case_purge', p_case, v_uid)
+    on conflict on constraint death_evidence_object_removals_pkey
+      do update set reason = 'case_purge', case_id = excluded.case_id
+      where public.death_evidence_object_removals.status <> 'removed';
+  end loop;
+  insert into public.audit_logs (actor_id, estate_id, action, target_table, target_id, metadata, source)
+  values (v_uid, v_estate, 'death_case.evidence_purge_requested', 'death_verification_cases', p_case,
+          jsonb_build_object('severity', 'high', 'case_id', p_case), 'admin');
+  return query
+    select r.evidence_object from public.death_evidence_object_removals r
+     where r.case_id = p_case and r.reason = 'case_purge' and r.status <> 'removed'
+     order by r.evidence_object;
+end $function$;
+revoke execute on function public.begin_death_evidence_case_purge(uuid, text) from public, anon, service_role;
+grant  execute on function public.begin_death_evidence_case_purge(uuid, text) to authenticated;
+
+-- ── finish_death_evidence_case_purge(case) → text                                  [admin, AAL2] ──
+-- Completes the purge ONLY when nothing remains under the case's prefix in the evidence bucket; otherwise
+-- refuses (`evidence_copies_remain`) and changes nothing, and a retry resumes. It does NOT delete the
+-- case or its receipts: how long a decided case is kept is retention policy, which 0079 does not change
+-- (and a decided case is held by estate_lifecycle.updated_case_id anyway). What it guarantees is the
+-- other direction: once complete, deleting the case — by whatever process retention later decides —
+-- strands nothing, and the copies guard no longer stands in its way. Idempotent once complete.
+create or replace function public.finish_death_evidence_case_purge(p_case uuid)
+ returns text
+ language plpgsql
+ volatile
+ security definer
+ set search_path to 'public'
+as $function$
+declare
+  v_uid    uuid;
+  v_estate uuid;
+  v_state  text;
+begin
+  perform public.admin_require_gate();
+  v_uid := auth.uid();
+  select p.estate_id, p.state into v_estate, v_state from public.death_evidence_case_purges p where p.case_id = p_case for update;
+  if v_estate is null then
+    raise exception 'purge_not_started' using errcode = 'P0001';
+  end if;
+  if v_state = 'complete' then
+    return 'copies_removed';                      -- replay: no re-stamp, no second audit event
+  end if;
+  if exists (select 1 from storage.objects o where o.bucket_id = 'death-evidence' and o.name like format('cases/%s/%%', p_case)) then
+    raise exception 'evidence_copies_remain' using errcode = 'P0001';
+  end if;
+  update public.death_evidence_case_purges set state = 'complete', completed_at = clock_timestamp() where case_id = p_case;
+  insert into public.audit_logs (actor_id, estate_id, action, target_table, target_id, metadata, source)
+  values (v_uid, v_estate, 'death_case.evidence_purge_completed', 'death_verification_cases', p_case,
+          jsonb_build_object('severity', 'high', 'case_id', p_case), 'admin');
+  return 'copies_removed';
+end $function$;
+revoke execute on function public.finish_death_evidence_case_purge(uuid) from public, anon, service_role;
+grant  execute on function public.finish_death_evidence_case_purge(uuid) to authenticated;
+
+-- ── Deletion guards: a case or a bound receipt cannot be deleted while its bytes are stored ─────────
+create or replace function public.death_evidence_copies_guard()
+ returns trigger
+ language plpgsql
+ security definer
+ set search_path to 'public'
+as $function$
+begin
+  if tg_table_name = 'death_verification_cases' then
+    if exists (select 1 from storage.objects o where o.bucket_id = 'death-evidence' and o.name like format('cases/%s/%%', old.id)) then
+      raise exception 'evidence_copies_remain' using errcode = 'P0001',
+        detail = 'Remove this case''s evidence copies first (begin/finish_death_evidence_case_purge).';
+    end if;
+  elsif old.evidence_object is not null
+        and exists (select 1 from storage.objects o where o.bucket_id = 'death-evidence' and o.name = old.evidence_object) then
+    raise exception 'evidence_copies_remain' using errcode = 'P0001';
+  end if;
+  return old;
+end $function$;
+revoke execute on function public.death_evidence_copies_guard() from public, anon, authenticated, service_role;
+drop trigger if exists death_verification_cases_copies_guard on public.death_verification_cases;
+create trigger death_verification_cases_copies_guard
+  before delete on public.death_verification_cases
+  for each row execute function public.death_evidence_copies_guard();
+drop trigger if exists death_verification_evidence_copies_guard on public.death_verification_evidence;
+create trigger death_verification_evidence_copies_guard
+  before delete on public.death_verification_evidence
+  for each row execute function public.death_evidence_copies_guard();

@@ -127,6 +127,9 @@ const REGISTRY: Record<string, BucketConfig> = {
   // pull of PII scans. 60/min covers a reviewer opening both docs across several claims per minute.
   claims_view_evidence:          { tier: 2, keyBy: "user", limit: 60, window: "1 m" },
   claims_view_death_evidence:    { tier: 2, keyBy: "user", limit: 60, window: "1 m" },
+  // Death-evidence copy removal (0079): admin-gated in the routines; rare, deliberate actions.
+  claims_sweep_death_evidence_orphans: { tier: 2, keyBy: "user", limit: 10, window: "1 m" },
+  claims_purge_death_evidence_case:    { tier: 2, keyBy: "user", limit: 10, window: "1 m" },
   // Admin orphan-sweep (api/claims/[action].ts -> list_orphan_storage_objects + service-role remove). Tier-2
   // anti-abuse; the admin gate in the RPC is the boundary. Low limit — a sweep is a rare deliberate action.
   claims_sweep_orphans:          { tier: 2, keyBy: "user", limit: 10, window: "1 m" },
