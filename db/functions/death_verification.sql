@@ -218,6 +218,21 @@ grant  execute on function public.initiate_death_verification_case(uuid) to auth
 -- The document must belong to the case's estate — the multi-source-agreement rule from
 -- `submit_claim_with_evidence`, one join shorter. A document in another estate and a document that
 -- does not exist refuse identically.
+--
+-- ★ ONE RECEIPT PER REQUEST AND DOCUMENT (0079). The same document sent with the same request is the
+-- same submission, whoever sends it and however often: a Vault document has no versions (a replace
+-- swaps the bytes under the same id) and this table carries one kind of evidence. A repeat returns the
+-- EXISTING receipt's id. It writes no row and no audit event, and it leaves the original submitter,
+-- time and review state untouched. That is what makes a retry after an unanswered send safe.
+--
+-- ★ ATOMIC, NOT CHECK-THEN-INSERT. Identity is the unique index
+-- `death_verification_evidence_case_document_key`. Two concurrent calls race on the index: one inserts,
+-- the other waits for it to commit and then finds its row. The audit event is written only by the call
+-- whose insert took effect.
+--
+-- ★ A REPEAT IS AUTHORIZED LIKE A FIRST SEND. Every gate below (caller, designee, open request, document
+-- in estate) runs before the existing receipt is looked up. A refused caller learns nothing about
+-- whether the document was already sent, and a decided request still refuses with `case_not_open`.
 create or replace function public.attach_death_verification_evidence(p_case uuid, p_document uuid)
  returns uuid
  language plpgsql
@@ -257,7 +272,22 @@ begin
 
   insert into public.death_verification_evidence (case_id, estate_id, document_id, submitted_by)
   values (p_case, v_estate, p_document, v_uid)
+  on conflict (case_id, document_id) do nothing
   returning id into v_evidence;
+
+  if v_evidence is null then
+    -- The same submission already exists (committed: ON CONFLICT waited for any concurrent writer).
+    -- Return it unchanged. No new row, no new event.
+    select e.id into v_evidence
+      from public.death_verification_evidence e
+     where e.case_id = p_case and e.document_id = p_document;
+    if v_evidence is null then
+      -- The conflicting receipt vanished between the two statements. Never report success without
+      -- a receipt; the caller re-reads the request.
+      raise exception 'evidence_conflict_retry' using errcode = '40001';
+    end if;
+    return v_evidence;
+  end if;
 
   perform public.write_audit(
     'death_case.evidence_attached', 'death_verification_evidence', v_evidence, v_estate,
@@ -266,6 +296,40 @@ begin
 end $function$;
 revoke execute on function public.attach_death_verification_evidence(uuid, uuid) from public, anon;
 grant  execute on function public.attach_death_verification_evidence(uuid, uuid) to authenticated;
+
+-- ────────────────────────────────────────────────────────────────────────────────────────────────
+-- death_evidence_attach_contract() → text                                   [authenticated, read-only]
+-- ────────────────────────────────────────────────────────────────────────────────────────────────
+--
+-- Tells the app whether sending the same document to the same request again is safe on THIS
+-- database. The answer is read from the catalog on every call, so it is true only while the identity
+-- index actually exists, is unique and valid, and covers exactly (case_id, document_id). Anything
+-- else answers 'unconfirmed', and an app that cannot call this at all (an older server) must treat
+-- that the same way: check the request, never offer to send again.
+--
+-- No estate, request or document data is read or returned.
+create or replace function public.death_evidence_attach_contract()
+ returns text
+ language sql
+ stable
+ security definer
+ set search_path to 'public'
+as $function$
+  select case when exists (
+    select 1
+      from pg_catalog.pg_index i
+      join pg_catalog.pg_class ix on ix.oid = i.indexrelid
+     where i.indrelid = 'public.death_verification_evidence'::regclass
+       and ix.relname = 'death_verification_evidence_case_document_key'
+       and i.indisunique and i.indisvalid and i.indpred is null
+       and (select array_agg(a.attname::text order by k.ord)
+              from unnest(i.indkey::int2[]) with ordinality as k(attnum, ord)
+              join pg_catalog.pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum)
+           = array['case_id', 'document_id']
+  ) then 'one_receipt_per_request_document' else 'unconfirmed' end
+$function$;
+revoke execute on function public.death_evidence_attach_contract() from public, anon;
+grant  execute on function public.death_evidence_attach_contract() to authenticated;
 
 -- ────────────────────────────────────────────────────────────────────────────────────────────────
 -- cancel_death_verification_case(p_case) → text                            [authenticated, gated]

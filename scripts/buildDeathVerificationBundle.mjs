@@ -63,6 +63,10 @@ buildBundle(
       // ★ PHASE 11-F: the outbox age gate, stale protection and audited purge. Loaded after
       // the safety routines because `owner_notice_age_gate` derives from the window duration.
       'db/functions/outbox_safety.sql',
+      // ★ 0079, AFTER the routines it re-states. `attach_death_verification_evidence` resolves its
+      // ON CONFLICT target at execution time, so the routine and the identity index it needs must
+      // travel together: a re-paste of this bundle must never install the routine without the index.
+      'db/migrations/0079_20261204_death_evidence_attach_identity.sql',
     ],
     controls: [
       ['db/migrations/0052_20260812_death_verification_foundation.sql', 'create table if not exists public.estate_lifecycle'],
@@ -77,6 +81,12 @@ buildBundle(
       ['db/migrations/0052_20260812_death_verification_foundation.sql', 'missing an 11-C foundation state'],
       ['db/functions/death_verification.sql', 'create or replace function public.initiate_death_verification_case'],
       ['db/functions/death_verification.sql', 'create or replace function public.attach_death_verification_evidence'],
+      // ★ 0079: one receipt per request and document. The identity, the refusal to apply over
+      // historical duplicates, and the contract the app reads must all ship.
+      ['db/migrations/0079_20261204_death_evidence_attach_identity.sql',
+        'create unique index if not exists death_verification_evidence_case_document_key'],
+      ['db/migrations/0079_20261204_death_evidence_attach_identity.sql', '0079_duplicate_evidence'],
+      ['db/functions/death_verification.sql', 'create or replace function public.death_evidence_attach_contract'],
       ['db/functions/death_verification.sql', 'create or replace function public.admin_review_death_evidence'],
       ['db/functions/death_verification.sql', 'create or replace function public.admin_set_attained_verification_level'],
       ['db/functions/death_verification.sql', 'create or replace function public.admin_decide_death_verification_case'],
