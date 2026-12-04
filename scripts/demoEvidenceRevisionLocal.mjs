@@ -282,7 +282,7 @@ const held = await holder;
 control(held.code === 0, 'the replace committed', held.err.slice(0, 120));
 check(racing.status === 409 && racing.json?.error === 'evidence_file_changed', '[HTTP][PG][STORAGE][AUTH]', 'the in-flight send for A is REFUSED when the replace commits first — never bound to B', `${racing.status} ${racing.json?.error}`);
 check(events(3) === 0 && +sql(`select count(*) from public.death_verification_evidence where document_id = '${docId(3)}';`) === 0, '[PG]', 'no receipt and no event for document 3');
-check(copies(3) === 0 && sql(`select refusal from public.death_evidence_submissions where document_id = '${docId(3)}';`) === 'file_changed', '[PG][STORAGE]', 'the copy it made was removed; the attempt records why');
+check(copies(3) === 1 && sql(`select concat_ws('|', state, refusal) from public.death_evidence_submissions where document_id = '${docId(3)}';`) === 'refused|file_changed', '[PG][STORAGE]', 'the copy it made is KEPT, unbound, for the gated sweep (a send never removes); the attempt is closed and records why');
 
 // ══ 8 · two clients submitting the same revision ═══════════════════════════════════════════════════
 console.log('\n8 · TWO CLIENTS, SAME REVISION (document 4)');
@@ -296,7 +296,7 @@ check(ids[0] && ids[0] === ids[1], '[HTTP][PG][STORAGE][AUTH]', 'both senders re
 check([s1.status, s2.status].sort().join(',') === '200,201', '[HTTP]', 'one recorded it (201), the other joined it (200)');
 check(+sql(`select count(*) from public.death_verification_evidence where document_id = '${docId(4)}';`) === 1 && events(4) === 1, '[PG]', 'one receipt, one attachment event');
 check(sql(`select string_agg(state, ',' order by state) from public.death_evidence_submissions where document_id = '${docId(4)}';`) === 'bound,joined', '[PG]', 'both attempts recorded: one bound, one joined');
-check(copies(4) === 1, '[PG][STORAGE]', 'the surplus copy was removed; one copy remains');
+check(copies(4) === 2, '[PG][STORAGE]', 'the surplus copy is KEPT, unbound, for the gated sweep (a send never removes); two copies, one bound');
 const ED = ids[0];
 
 // ══ 9 · who may not ═════════════════════════════════════════════════════════════════════════════════
@@ -468,7 +468,9 @@ const sweep = (p, grace) => call(p, '/api/claims/sweep_death_evidence_orphans', 
 const nExecSweep = await sweep(exec, 0);
 check(nExecSweep.status === 403, '[HTTP][PG][AUTH]', 'the executor cannot sweep', `${nExecSweep.status} ${nExecSweep.json?.error}`);
 const fresh = await sweep(admin, 0);
-check(fresh.status === 200 && fresh.json?.claimed === 0 && exists(ORPHAN), '[HTTP][PG][STORAGE][AUTH]', 'an attempt that has not expired is NOT an orphan — it may still complete — and is left alone', JSON.stringify(fresh.json));
+check(fresh.status === 200 && fresh.json?.claimed === 2 && fresh.json?.removed === 2 && copies(3) === 0 && copies(4) === 1, '[HTTP][PG][STORAGE][AUTH]', 'the sweep removes, through the gate, exactly the two copies the sends of sections 7 and 8 left behind', JSON.stringify(fresh.json));
+check(sql(`select string_agg(concat_ws(':', r.reason, r.status, s.state), ',' order by s.state) from public.death_evidence_object_removals r join public.death_evidence_submissions s on r.submission_id = s.id where s.document_id in ('${docId(3)}', '${docId(4)}');`) === 'abandoned_copy:removed:joined,abandoned_copy:removed:refused', '[PG]', '…each recorded as an abandoned copy of a closed attempt (one joined, one refused)');
+check(exists(ORPHAN), '[HTTP][PG][STORAGE][AUTH]', 'an attempt that has not expired is NOT an orphan — it may still complete — and is left alone');
 // Ten minutes pass for the interrupted attempt only (its expiry is moved, nothing else).
 sql(`update public.death_evidence_submissions set expires_at = clock_timestamp() - interval '1 minute' where id = '${orphanSub}';`);
 const boundCopies = () => sql(`select count(*) from public.death_verification_evidence e join storage.objects o on o.bucket_id = 'death-evidence' and o.name = e.evidence_object;`);
@@ -557,23 +559,29 @@ check(tidy.status === 200 && tidy.json?.removed === 1 && !exists(stray2), '[HTTP
 console.log('\n15 · ROLLBACK (the docs block, verbatim) — then RE-APPLY 0079');
 const doc79 = readFileSync(join(ROOT, 'docs/death-evidence-revision-binding.md'), 'utf8');
 const rb = (doc79.match(/```sql\n(-- rollback-0079\n[\s\S]*?)```/) ?? [])[1];
-control(Boolean(rb) && /create or replace function public\.list_death_verification_evidence/i.test(rb) && /"attach_death_verification_evidence"/.test(rb) && /"admin_review_death_evidence"/.test(rb), 'the rollback block is found in the runbook and names all three routines');
+control(Boolean(rb) && /create or replace function public\.list_death_verification_evidence/i.test(rb), 'the rollback block is found in the runbook and restores the reader');
+check(!/attach_death_verification_evidence|admin_review_death_evidence|death_verification_evidence_must_bind/i.test(rb.replace(/--[^\n]*/g, '')), '[DOC]', 'the rollback block does not touch attach, review or the bind-on-insert trigger (it lowers no gate)');
 const boundRows = () => sql(`select string_agg(row_to_json(e)::text, E'\n' order by id) from public.death_verification_evidence e where file_version is not null;`);
 const boundBefore15 = boundRows();
 const copiesBefore15 = sql(`select count(*) from storage.objects where bucket_id = 'death-evidence';`);
 control(boundBefore15.split('\n').length >= 5, 'several bound receipts exist before the rollback', String(boundBefore15.split('\n').length));
+const unopened = sql(`select e.id from public.death_verification_evidence e where e.file_version is not null and e.review_status = 'received' and not exists (select 1 from public.death_evidence_file_opens o where o.evidence_id = e.id and o.outcome = 'verified') order by e.id limit 1;`);
+control(/^[0-9a-f-]{36}$/.test(unopened), 'a bound receipt nobody has opened exists before the rollback');
 sql(rb, 'rollback-0079');
 await stack.reloadSchema();
 const rolled = catalog();
-const THREE = ['fn admin_review_death_evidence(uuid, text, text)', 'fn attach_death_verification_evidence(uuid, uuid)', 'fn list_death_verification_evidence(uuid)'];
-check(THREE.every((k) => rolled.get(k) === before.get(k)) && THREE.every((k) => after.get(k) !== before.get(k)), '[PG]', 'the three routines are back to their EXACT pre-0079 fingerprint (body, privileges, definer) — and 0079 had changed each');
-check(!rolled.has('fn death_evidence_attach_contract()') && !rolled.has('trigger death_verification_evidence.death_verification_evidence_must_bind'), '[PG]', 'the contract probe and the bind-on-insert trigger are gone');
+const LIST = 'fn list_death_verification_evidence(uuid)', KEPT = ['fn admin_review_death_evidence(uuid, text, text)', 'fn attach_death_verification_evidence(uuid, uuid)'];
+check(rolled.get(LIST) === before.get(LIST) && after.get(LIST) !== before.get(LIST), '[PG]', 'the reader is back to its EXACT pre-0079 fingerprint (body, privileges, definer) — and 0079 had changed it');
+check(KEPT.every((k) => rolled.get(k) === after.get(k) && after.get(k) !== before.get(k)), '[PG]', 'attach and review KEEP their 0079 fingerprints: no gate is lowered');
+check(!rolled.has('fn death_evidence_attach_contract()') && rolled.has('trigger death_verification_evidence.death_verification_evidence_must_bind'), '[PG]', 'the contract probe is gone; the bind-on-insert trigger stays');
 check(rolled.has('rel death_evidence_submissions') && rolled.has('trigger death_verification_cases.death_verification_cases_copies_guard') && rolled.has('bucket death-evidence'), '[PG][STORAGE]', 'tables, the bucket and the deletion guards are kept');
 check(boundRows() === boundBefore15 && sql(`select count(*) from storage.objects where bucket_id = 'death-evidence';`) === copiesBefore15, '[PG][STORAGE]', 'every bound receipt is byte-identical, and every copy is still there');
 const probe = await rpc(exec, 'death_evidence_attach_contract', {});
 check(!probe.ok && probe.code === 'PGRST202', '[PG][HTTP:rest][AUTH]', 'a #243 client now finds no revision contract, so it stays check-only', probe.code);
 const oldAgain = await rpc(exec, 'attach_death_verification_evidence', { p_case: CASE, p_document: docId(6) });
-check(oldAgain.ok && sql(`select file_version is null from public.death_verification_evidence where id = '${oldAgain.data}';`) === 't', '[PG][HTTP:rest][AUTH]', 'the pre-0079 attach works again (an unbound receipt, as before 0079)');
+check(!oldAgain.ok && oldAgain.message === 'client_update_required', '[PG][HTTP:rest][AUTH]', 'the pre-0079 attach still refuses: no receipt of unknown bytes can be minted while rolled back', oldAgain.message);
+const blind = await rpc(adminB, 'admin_review_death_evidence', { p_evidence: unopened, p_outcome: 'reviewed_accepted', p_note: 'synthetic' });
+check(!blind.ok && blind.message === 'evidence_file_not_verified', '[PG][HTTP:rest][AUTH]', 'a receipt nobody opened still cannot be accepted while rolled back', blind.message);
 sql(readFileSync(join(ROOT, 'db/migrations', MIG79), 'utf8'), `${MIG79} re-applied`);
 await stack.reloadSchema();
 const reapplied = catalog();
@@ -581,7 +589,7 @@ const drift = [...new Set([...after.keys(), ...reapplied.keys()])].filter((k) =>
 check(drift.length === 0, '[PG]', 're-applying 0079 restores exactly the post-0079 catalog', drift.join(', '));
 check(boundRows() === boundBefore15, '[PG]', 'bound receipts untouched by the re-apply');
 const s6 = await submit(exec, 6, 2);   // document 6 was replaced in section 6: its current revision is 2 (file B)
-check(s6.status === 201 && s6.json?.result === 'recorded' && row(s6.json.evidenceId) === `received|2|${sha(B)}`, '[HTTP][PG][STORAGE][AUTH]', 'the new route works again: document 6 sent as its current revision, beside the unbound receipt written during the rollback', `${s6.status} ${s6.json?.error ?? ''}`);
+check(s6.status === 201 && s6.json?.result === 'recorded' && row(s6.json.evidenceId) === `received|2|${sha(B)}`, '[HTTP][PG][STORAGE][AUTH]', 'the new route works again: document 6 sent as its current revision', `${s6.status} ${s6.json?.error ?? ''}`);
 
 console.log('\n16 · THE REPLICAS AT THE END');
 const replicaEnd = replicaState().split('\n'), replicaStart = replicaBefore.split('\n');

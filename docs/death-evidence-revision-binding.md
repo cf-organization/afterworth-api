@@ -122,7 +122,8 @@ It never returns a review outcome or a digest.
 
 | Client | Behaviour after 0079 |
 |---|---|
-| Shipped mobile builds (pilot c78d104c, 833187e2, a4c1030) | No evidence panel, so they never call attach. Unaffected. |
+| Designated pilot builds (c78d104c, 833187e2) | No death-evidence code. Unaffected. |
+| Combined candidate a4c1030 | **Contains #239's panel and its strict reader** (an earlier version of this row said it had none: wrong). It cannot read a 0079 list. Never the 0079 evidence client. |
 | Mobile #239 at 262b066 (unmerged, never shipped) | Its strict list decoder rejects the new `file_version` key, and it keys sends on the retired contract string. It would show a read error and offer no send. Superseded by #243. |
 | Anything calling `attach_death_verification_evidence` | Gets its usual gates, then `client_update_required`. It cannot name a revision, so it cannot attach. |
 | Admin console on `main` | Listing is unchanged. **Accept is refused** (`evidence_file_not_verified`) because it has no Open control. Reject works. Admin draft PR #11 adds the control. |
@@ -162,371 +163,76 @@ copy exists. The cascade from `estates` reaches both. No application routine del
 (`deletion_paused`) and the gate answers `paused` for every object. Nothing in 0079 grants or revokes
 anything on 0070's routines.
 
+**0070 is not required.** On a database where 0070 was never applied (non-production today), `death_evidence_removal_paused()`
+is true. It asks `to_regprocedure` first, inside a `CASE`, so it never asks for a privilege on a routine
+that does not exist. Submission, the verified open and review need nothing from 0070 and work normally. Every
+removal door is closed:
+- both claims refuse `deletion_paused` before claiming anything;
+- the gate answers `paused`;
+- the API's sweep and purge routes answer `409 deletion_paused`;
+- **the send path removes nothing**. A copy left by an interrupted, joined or refused send stays in the private
+  bucket, unbound, with its attempt closed or pending.
+
+Once the gate exists and is granted, the sweep claims those copies (`unfinished_submission`,
+`abandoned_copy`) and removes them through the gate. Proven by `scripts/verifyEvidenceRemovalPaused.mjs`.
+
+**A case or a bound receipt cannot be deleted while its copies exist** (the guards above). While removal is
+unavailable, no copy can be removed, so such a case cannot be deleted either. No application routine
+deletes a case or an estate; this only refuses a manual delete.
+
 **Retention is not changed.** Nothing runs on a schedule; a bound copy is never selected by the sweep; the
 existing Vault orphan sweep only ever lists the `documents` bucket.
 
 ## Rollback
 
-Order: **mobile, then admin, then API, then SQL** — the reverse of rollout.
+**A rollback restores reader compatibility and keeps every gate closed.** It must not reopen either of the
+two things 0079 closed: accepting evidence nobody opened, and minting receipts of unknown bytes.
 
-1. Mobile #243 needs nothing: once the contract probe is gone it reads `unconfirmed` and stays
-   check-only. (#239 at 262b066 would fail its strict list decoder on 0079 — it must not be the build
-   rolled back *to* while 0079 is live.)
-2. Admin: redeploy the previous build. Accept is refused by a 0079 API until the SQL below runs (Reject
-   works) — the same accept gap as rollout, in reverse.
-3. API: redeploy the previous build (the submit, sweep and purge routes disappear).
-4. SQL: the block below. It restores the three pre-0079 routine bodies **verbatim** and removes the
-   contract probe and the bind-on-insert trigger. It keeps every row, column, copy, attempt, open, claim
-   and purge record, the bucket, the immutability trigger and the two deletion guards. After it, old
-   clients attach unbound receipts again, and an accept no longer requires an open. Re-applying 0079
-   afterwards is safe: every statement in it is guarded or `create or replace`.
+> **Superseded (2026-12-04).** The block previously here restored the pre-0079 `attach` and
+> `admin_review` bodies and dropped the bind-on-insert trigger. Rehearsed after real use, it let a reviewer
+> **accept a bound receipt that nobody had opened**, and let old clients attach unbound receipts again. Do
+> not use it; it is replaced by the block below.
 
-Proven locally by `scripts/demoEvidenceRevisionLocal.mjs` section 15: the three routines' catalog
-fingerprints (body, ACL, security definer) equal the pre-0079 snapshot; bound receipts are byte-identical
-before and after; the old attach works; 0079 re-applies and its new route works again.
+Order: **API, then SQL, then admin.**
+
+1. API: redeploy the previous build. The submit, open, sweep and purge routes disappear.
+2. SQL: the block below.
+   - **Restored:** `list_death_verification_evidence`, to the 0074 body verbatim. A pre-0079 reader
+     (#239 at 262b066, or a4c1030) can decode the list again; #243 reads it too.
+   - **Removed:** `death_evidence_attach_contract()`. #243 reads `unconfirmed`: it can still **read** what was
+     sent, and it **cannot send**.
+   - **Kept:** `admin_review_death_evidence` at its 0079 body. An accept still needs this reviewer's
+     verified open, made after the latest failed check. The previous API has no open route, so no new open
+     can be made, and **acceptance stays unavailable until 0079 and its API return**. Reject works, as before
+     0079. A reviewer who verified a receipt's exact bytes before the rollback can still accept that one.
+   - **Kept:** `attach_death_verification_evidence` at its 0079 body (`client_update_required`), so **intake
+     stays closed**, and the bind-on-insert trigger.
+   - **Kept:** every row, column, copy, attempt, open, claim and purge record, the bucket, the triggers, and
+     every other 0079 routine.
+   - Re-applying 0079 afterwards is safe: every statement in it is guarded or `create or replace`.
+3. Admin: the previous build (Accept refused unless that reviewer verified the exact bytes before; Reject
+   works). Admin #11 left in place fails closed against the previous API.
+4. Mobile #243 needs nothing.
+
+Optional, an owner decision: to close review entirely (Reject too) while rolled back, also run
+`revoke execute on function public.admin_review_death_evidence(uuid, text, text) from authenticated;`, and
+restore it with the matching `grant … to authenticated;`.
+
+Proven locally by `scripts/demoEvidenceRevisionLocal.mjs` section 15:
+- the list routine's fingerprint (body, ACL, definer) equals the pre-0079 snapshot;
+- attach and review keep their 0079 fingerprints;
+- bound receipts and copies are byte-identical before and after;
+- the old attach still refuses;
+- an unopened receipt cannot be accepted;
+- 0079 re-applies, and its route works again.
 
 ```sql
 -- rollback-0079
--- Restores the three pre-0079 routine bodies verbatim (attach and review from db/bootstrap/60_functions.sql,
--- list from 0074), removes the contract probe and the bind-on-insert trigger. KEEPS every row and object.
+-- Restores the 0074 reader verbatim and removes the contract probe. Keeps 0079's attach and review (no gate
+-- is lowered) and every row and object.
 begin;
-drop trigger if exists death_verification_evidence_must_bind on public.death_verification_evidence;
+
 drop function if exists public.death_evidence_attach_contract();
-
-CREATE OR REPLACE FUNCTION "public"."attach_death_verification_evidence"("p_case" "uuid", "p_document" "uuid") RETURNS "uuid"
-    LANGUAGE "plpgsql" SECURITY DEFINER
-    SET "search_path" TO 'public'
-    AS $$
-declare
-  v_uid        uuid := auth.uid();
-  v_estate     uuid;
-  v_status     text;
-  v_doc_estate uuid;
-  v_evidence   uuid;
-begin
-  if v_uid is null then
-    raise exception 'auth_required' using errcode = '42501';
-  end if;
-
-  select c.estate_id, c.status into v_estate, v_status
-    from public.death_verification_cases c
-   where c.id = p_case;
-  -- Nonexistent case and foreign case answer with the same bytes: the caller learns nothing about
-  -- whether a case exists anywhere they are not a designee.
-  if v_estate is null or not public.is_estate_executor(v_estate, v_uid) then
-    raise exception 'not_authorized' using errcode = '42501';
-  end if;
-
-  if v_status <> 'open' then
-    raise exception 'case_not_open' using errcode = 'P0001';
-  end if;
-
-  select d.estate_id into v_doc_estate from public.documents d where d.id = p_document;
-  -- One sentinel for missing and foreign alike: a designee cannot probe the document space of
-  -- other estates through attachment errors.
-  if v_doc_estate is null or v_doc_estate <> v_estate then
-    raise exception 'doc_not_in_estate' using errcode = 'P0001';
-  end if;
-
-  insert into public.death_verification_evidence (case_id, estate_id, document_id, submitted_by)
-  values (p_case, v_estate, p_document, v_uid)
-  returning id into v_evidence;
-
-  perform public.write_audit(
-    'death_case.evidence_attached', 'death_verification_evidence', v_evidence, v_estate,
-    jsonb_build_object('case_id', p_case, 'evidence_id', v_evidence, 'document_id', p_document));
-  return v_evidence;
-end $$;
-
-CREATE OR REPLACE FUNCTION "public"."authorize_purge"("p_outbox_id" "uuid") RETURNS TABLE("v_bucket" "text", "v_path" "text")
-    LANGUAGE "plpgsql" SECURITY DEFINER
-    SET "search_path" TO 'public'
-    AS $$
-declare v_estate uuid;
-begin
-  if auth.uid() is null then raise exception 'auth_required' using errcode = '42501'; end if;
-  select o.estate_id into v_estate
-    from public.storage_deletion_outbox o where o.id = p_outbox_id and o.status <> 'purged';
-  if not found then raise exception 'outbox_not_found_or_purged' using errcode = 'P0002'; end if;
-  if not public.is_estate_owner(v_estate) then raise exception 'not_estate_owner' using errcode = '42501'; end if;
-
-  update public.storage_deletion_outbox set attempts = attempts + 1 where id = p_outbox_id;
-  return query
-    select o.bucket, o.object_path from public.storage_deletion_outbox o where o.id = p_outbox_id;
-end;
-$$;
-revoke execute on function public.attach_death_verification_evidence(uuid, uuid) from public, anon;
-grant  execute on function public.attach_death_verification_evidence(uuid, uuid) to authenticated;
-
-CREATE OR REPLACE FUNCTION "public"."admin_review_death_evidence"("p_evidence" "uuid", "p_outcome" "text", "p_note" "text" DEFAULT NULL::"text") RETURNS "text"
-    LANGUAGE "plpgsql" SECURITY DEFINER
-    SET "search_path" TO 'public'
-    AS $$
-declare
-  v_uid     uuid;
-  v_case    uuid;
-  v_estate  uuid;
-  v_status  text;
-begin
-  perform public.admin_require_gate();
-  v_uid := auth.uid();
-
-  if p_outcome not in ('reviewed_accepted', 'reviewed_rejected') then
-    raise exception 'invalid_review_outcome' using errcode = 'P0001';
-  end if;
-
-  select e.case_id, e.estate_id, e.review_status
-    into v_case, v_estate, v_status
-    from public.death_verification_evidence e
-   where e.id = p_evidence
-   for update;
-  if v_case is null then
-    raise exception 'evidence_not_found' using errcode = 'P0002';
-  end if;
-
-  if v_status = p_outcome then
-    return v_status; -- idempotent replay: no re-stamp, no re-audit
-  end if;
-  if v_status <> 'received' then
-    raise exception 'evidence_already_reviewed' using errcode = 'P0001';
-  end if;
-
-  update public.death_verification_evidence
-     set review_status = p_outcome, reviewed_by = v_uid, reviewed_at = now(), review_note = p_note
-   where id = p_evidence;
-
-  -- Direct insert, source='admin', severity high — the admin_decide_claim_packet precedent.
-  -- Metadata names ids and the outcome; never document contents, titles, or claimant identity.
-  insert into public.audit_logs (actor_id, estate_id, action, target_table, target_id, metadata, source)
-  values (v_uid, v_estate, 'death_case.evidence_reviewed', 'death_verification_evidence', p_evidence,
-          jsonb_build_object('severity', 'high', 'case_id', v_case,
-                            'evidence_id', p_evidence, 'outcome', p_outcome),
-          'admin');
-  return p_outcome;
-end $$;
-
-CREATE OR REPLACE FUNCTION "public"."admin_set_attained_verification_level"("p_case" "uuid", "p_level" "public"."verification_level", "p_basis" "text" DEFAULT NULL::"text") RETURNS "text"
-    LANGUAGE "plpgsql" SECURITY DEFINER
-    SET "search_path" TO 'public'
-    AS $$
-declare
-  v_uid    uuid;
-  v_estate uuid;
-  v_status text;
-  v_old    public.verification_level;
-begin
-  perform public.admin_require_gate();
-  v_uid := auth.uid();
-
-  if p_level is null then
-    raise exception 'invalid_verification_level' using errcode = 'P0001';
-  end if;
-
-  select c.estate_id, c.status, c.attained_level
-    into v_estate, v_status, v_old
-    from public.death_verification_cases c
-   where c.id = p_case
-   for update;
-  if v_estate is null then
-    raise exception 'case_not_found' using errcode = 'P0002';
-  end if;
-  if v_status <> 'open' then
-    raise exception 'case_not_open' using errcode = 'P0001';
-  end if;
-
-  if v_old is not distinct from p_level then
-    return p_level::text; -- idempotent replay: no re-stamp, no re-audit
-  end if;
-
-  update public.death_verification_cases
-     set attained_level = p_level, updated_at = now()
-   where id = p_case;
-
-  insert into public.audit_logs (actor_id, estate_id, action, target_table, target_id, metadata, source)
-  values (v_uid, v_estate, 'death_case.attained_level_set', 'death_verification_cases', p_case,
-          jsonb_build_object('severity', 'high', 'case_id', p_case,
-                            'old_level', v_old::text, 'new_level', p_level::text,
-                            'basis', p_basis),
-          'admin');
-  return p_level::text;
-end $$;
-
-CREATE OR REPLACE FUNCTION "public"."apply_estate_lifecycle_transition"("p_estate" "uuid", "p_to" "text", "p_case" "uuid", "p_reason" "text") RETURNS "void"
-    LANGUAGE "plpgsql" SECURITY DEFINER
-    SET "search_path" TO 'public'
-    AS $$
-declare
-  v_from text;
-begin
-  select l.state into v_from
-    from public.estate_lifecycle l
-   where l.estate_id = p_estate
-   for update;
-  if v_from is null then
-    v_from := 'active';
-  end if;
-
-  -- The closed map. An unknown current state is unreachable (table CHECK) but still refused here:
-  -- unknown state fails closed, it is never a wildcard. challenge_halted and released have NO
-  -- outbound edges, deliberately (see the header).
-  if not (
-       (v_from = 'active'                     and p_to = 'death_verification_pending')
-    or (v_from = 'death_verification_pending' and p_to = 'active')
-    or (v_from = 'death_verification_pending' and p_to = 'death_verified')
-    or (v_from = 'death_verified'             and p_to = 'owner_notification_dispatched')
-    or (v_from = 'owner_notification_dispatched' and p_to = 'challenge_window')
-    or (v_from = 'death_verification_pending' and p_to = 'challenge_halted')
-    or (v_from = 'death_verified'             and p_to = 'challenge_halted')
-    or (v_from = 'owner_notification_dispatched' and p_to = 'challenge_halted')
-    or (v_from = 'challenge_window'           and p_to = 'challenge_halted')
-    or (v_from = 'challenge_window'           and p_to = 'released')
-  ) then
-    raise exception 'invalid_lifecycle_transition' using errcode = 'P0001';
-  end if;
-
-  insert into public.estate_lifecycle (estate_id, state, updated_at, updated_case_id)
-  values (p_estate, p_to, now(), p_case)
-  on conflict (estate_id) do update
-    set state = excluded.state,
-        updated_at = excluded.updated_at,
-        updated_case_id = excluded.updated_case_id;
-
-  perform public.write_audit(
-    'estate_lifecycle.transition', 'estate_lifecycle', p_case, p_estate,
-    jsonb_build_object('from_state', v_from, 'to_state', p_to,
-                       'case_id', p_case, 'reason', p_reason));
-end $$;
-
-CREATE OR REPLACE FUNCTION "public"."approve_access_request"("p_request_id" "uuid", "p_visibility_tier" "text" DEFAULT 'limited_detail'::"text") RETURNS SETOF "public"."access_requests"
-    LANGUAGE "plpgsql" SECURITY DEFINER
-    SET "search_path" TO 'public', 'extensions'
-    AS $$
-declare
-  v_user      uuid := auth.uid();
-  v_estate    uuid;
-  v_requester uuid;
-  v_category  text;
-  v_status    text;
-  v_role      text;
-  v_grant_id  uuid;
-begin
-  if v_user is null then
-    raise exception 'unauthenticated' using errcode = '42501';
-  end if;
-
-  -- Lock the request row for the txn (no concurrent double-approve).
-  select estate_id, requester_user_id, category, status
-    into v_estate, v_requester, v_category, v_status
-  from public.access_requests
-  where id = p_request_id
-  for update;
-
-  if v_estate is null then
-    raise exception 'request_not_found';  -- P0001 -> 400
-  end if;
-
-  -- SECURITY SPINE (privilege gate): owner-only, BEFORE any mutation.
-  if not public.is_estate_owner(v_estate) then
-    raise exception 'not estate owner' using errcode = '42501';
-  end if;
-
-  -- Only a pending request can be approved (prevents double-approve / duplicate grant).
-  if v_status is distinct from 'pending' then
-    raise exception 'request_not_pending';  -- P0001 -> 400
-  end if;
-
-  -- Owner-chosen disclosure tier; restrict to the two document-meaningful tiers (mirrors
-  -- the grant UI's tierOptions). Avoids a raw CHECK violation (500) on a bad tier.
-  if p_visibility_tier not in ('full_detail','limited_detail') then
-    raise exception 'unsupported visibility tier';  -- P0001 -> 400
-  end if;
-
-  -- Resolve the requester's CURRENT NON-OWNERSHIP role in the estate (for grantee_role + the
-  -- ceiling matrix). The ownership exclusion stays IN the WHERE (mirrors create_access_request):
-  -- a (estate, user) may have >1 approved membership (no (estate,user) uniqueness — accept_
-  -- invitation keys idempotency on source_invitation_id; V2 adds ownership roles). A status-only
-  -- lookup could grab an OWNERSHIP row and stamp grantee_role='primary_user', which the
-  -- access_grants.grantee_role CHECK rejects -> a 500 on approval. Filtering here keeps
-  -- grantee_role valid AND resolves the role the SAME way the request's requester_role was stamped.
-  select m.role into v_role
-  from public.estate_memberships m
-  where m.estate_id = v_estate
-    and m.user_id = v_requester
-    and m.status = 'approved'
-    and not public.is_ownership_role(m.role)
-  limit 1;
-
-  -- Null = the requester is no longer an approved non-ownership member (revoked between request
-  -- and approval, or now only an ownership role). Clean 400 with a readable message — NOT a 500.
-  if v_role is null then
-    raise exception 'requester is no longer an eligible member of this estate';  -- P0001 -> 400
-  end if;
-
-  -- Create the ALREADY-APPROVED category grant (inline; create_document_grant is doc-only).
-  -- enforce_grant_ceiling no-ops here (document_id null). The one-active-category-grant
-  -- unique index may fire -> already-granted path in the handler below.
-  begin
-    insert into public.access_grants
-      (estate_id, grantee_user_id, grantee_role, professional_type,
-       document_id, category, visibility_tier, release_condition,
-       requires_step_up, status, granted_by_user_id,
-       approved_at, approved_by_user_id)
-    values
-      (v_estate, v_requester, v_role, null,
-       null, v_category, p_visibility_tier, 'after_access_request_approval',
-       false, 'active', v_user,
-       now(), v_user)
-    returning id into v_grant_id;
-  exception
-    when unique_violation then
-      -- Already-granted: an active category grant exists for this grantee. Link it, mark
-      -- the request approved, no duplicate, no error (idempotent).
-      select g.id into v_grant_id
-      from public.access_grants g
-      where g.estate_id = v_estate
-        and g.grantee_user_id = v_requester
-        and g.category = v_category
-        and g.status = 'active'
-      limit 1;
-  end;
-
-  update public.access_requests
-     set status = 'approved',
-         resolved_at = now(),
-         resolved_by_user_id = v_user,
-         resulting_grant_id = v_grant_id
-   where id = p_request_id;
-
-  perform public.write_audit(
-    'access_request.approved',
-    'access_requests',
-    p_request_id,
-    v_estate,
-    jsonb_build_object(
-      'grant_id', v_grant_id,
-      'category', v_category,
-      'grantee_user_id', v_requester,
-      'visibility_tier', p_visibility_tier
-    )
-  );
-
-  -- ★ PHASE 10-E — the REQUESTER learns the outcome of THEIR OWN request, and nothing else. The copy
-  -- says the request was approved; it does not say what became visible, which tier was chosen, or
-  -- what the estate contains. One notification, not two: the grant created above deliberately does
-  -- NOT also emit `access_grant.created`, because a person who asked one question should get one
-  -- answer.
-  perform public.emit_lifecycle_notification(
-    v_requester,
-    v_estate,
-    'access_request.approved',
-    public.notification_estate_home(v_estate, v_requester)
-  );
-
-  return query select r.* from public.access_requests r where r.id = p_request_id;
-end;
-$$;
-revoke execute on function public.admin_review_death_evidence(uuid, text, text) from public, anon;
-grant  execute on function public.admin_review_death_evidence(uuid, text, text) to authenticated;
 
 create or replace function public.list_death_verification_evidence(p_case uuid)
  returns jsonb
@@ -573,6 +279,7 @@ end;
 $function$;
 revoke execute on function public.list_death_verification_evidence(uuid) from public, anon, service_role;
 grant  execute on function public.list_death_verification_evidence(uuid) to authenticated;
+
 commit;
 ```
 

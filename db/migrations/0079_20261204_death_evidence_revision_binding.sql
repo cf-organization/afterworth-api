@@ -48,9 +48,16 @@
 -- 'one_receipt_per_request_revision' — never the old 'one_receipt_per_request_document', so the app
 -- build that keyed retries on that string stays check-only.
 --
--- ★ RETENTION. Evidence copies are kept for as long as their receipt exists. This file adds NO deletion
--- path for them; a retention and deletion policy for the `death-evidence` bucket is an open product
--- decision (docs/death-evidence-revision-binding.md).
+-- ★ RETENTION. Evidence copies are kept for as long as their receipt exists. Nothing is removed on a
+-- schedule. The only removal doors are the admin-requested orphan claim and case purge below, both behind
+-- the 0070 removal gate; a retention period for the `death-evidence` bucket is an open product decision
+-- (docs/death-evidence-revision-binding.md).
+--
+-- ★ 0070 IS NOT REQUIRED. Submission, the verified open and review need nothing from 0070. On a database
+-- without 0070 (or with its gate revoked from service_role) every removal door is closed: both claims
+-- refuse `deletion_paused` before claiming anything, the service gate answers `paused` for every object,
+-- and the API removes no copy outside that gate. Copies left by an interrupted or refused send stay in the
+-- private bucket, unbound, until the gate exists and an admin sweeps them.
 --
 -- Requires 0072 (file_version) and 0074 (the representative's reader, extended here). Idempotent.
 
@@ -800,8 +807,10 @@ create or replace function public.death_evidence_removal_paused()
  security definer
  set search_path to 'public'
 as $function$
-  select to_regprocedure('public.authorize_storage_removal(text[])') is null
-      or not has_function_privilege('service_role', 'public.authorize_storage_removal(text[])', 'EXECUTE');
+  -- CASE, not OR: SQL does not promise to evaluate OR's operands in order, and has_function_privilege on a
+  -- signature that does not exist RAISES. With 0070 absent the privilege is never asked about.
+  select case when to_regprocedure('public.authorize_storage_removal(text[])') is null then true
+              else not has_function_privilege('service_role', to_regprocedure('public.authorize_storage_removal(text[])'), 'EXECUTE') end;
 $function$;
 revoke execute on function public.death_evidence_removal_paused() from public, anon, authenticated, service_role;
 

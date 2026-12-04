@@ -141,8 +141,10 @@ export async function submitDeathEvidence(deps: EvidenceFileDeps, input: SubmitI
   if (outcome === "bound" && evidenceId) {
     return json(201, { result: "recorded", evidenceId, fileVersion: input.fileVersion });
   }
-  // Every other answer leaves this copy unbound.
-  await deps.removeEvidenceObject(objectName).catch(() => log("submit_death_evidence: surplus copy not removed"));
+  // Every other answer leaves this copy unbound. It is NOT removed here: the only way an evidence copy is
+  // removed is claim -> gate -> remove -> record (evidenceRemoval.ts), so a deletion pause, or a database
+  // without the 0070 gate, holds for this path too. The attempt is closed ('joined' / 'refused'), so the
+  // copy can never be bound, and the orphan sweep claims it as an abandoned copy once removal is allowed.
   if (outcome === "joined" && evidenceId) {
     return json(200, { result: "existing", evidenceId, fileVersion: input.fileVersion });
   }
