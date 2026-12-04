@@ -152,18 +152,42 @@ describe("submitDeathEvidence", () => {
     expect(calls.removed).toEqual([]);
   });
 
-  it("joined (a concurrent send of the same revision won): the other receipt is returned and this copy removed", async () => {
+  it("joined (a concurrent send of the same revision won): the other receipt is returned; this copy is LEFT for the gated sweep", async () => {
     const { deps, calls } = fakeDeps({ rpc: { begin_death_evidence_submission: begun() }, service: { complete_death_evidence_submission: { data: [{ outcome: "joined", evidence_id: EV }], error: null } } });
     const res = await submitDeathEvidence(deps, input);
     expect([res.status, (await res.json()).result]).toEqual([200, "existing"]);
-    expect(calls.removed).toEqual([`cases/${CASE}/${SUB}`]);
+    expect(calls.removed).toEqual([]);
   });
 
-  it("file_changed (the owner replaced it mid-send): refused by name, copy removed — never bound to the new file", async () => {
+  it("file_changed (the owner replaced it mid-send): refused by name, never bound to the new file; the copy is LEFT for the gated sweep", async () => {
     const { deps, calls } = fakeDeps({ rpc: { begin_death_evidence_submission: begun() }, service: { complete_death_evidence_submission: { data: [{ outcome: "file_changed", evidence_id: null }], error: null } } });
     const res = await submitDeathEvidence(deps, input);
     expect([res.status, (await res.json()).error]).toEqual([409, "evidence_file_changed"]);
-    expect(calls.removed).toHaveLength(1);
+    expect(calls.removed).toEqual([]);
+  });
+
+  // A deletion pause (or a database without the 0070 gate) must hold for a send too. The send path never
+  // removes: whatever complete answers, whatever goes wrong before it, no remover is called.
+  it.each([
+    ["bound", { data: [{ outcome: "bound", evidence_id: EV }], error: null }],
+    ["joined", { data: [{ outcome: "joined", evidence_id: EV }], error: null }],
+    ["file_changed", { data: [{ outcome: "file_changed", evidence_id: null }], error: null }],
+    ["case_not_open", { data: [{ outcome: "case_not_open", evidence_id: null }], error: null }],
+    ["not_authorized", { data: [{ outcome: "not_authorized", evidence_id: null }], error: null }],
+    ["invalid", { data: [{ outcome: "invalid", evidence_id: null }], error: null }],
+    ["no outcome", { data: [], error: null }],
+    ["unanswered", { data: null, error: { code: "57014", message: "timeout" } }],
+  ])("complete answers %s: the send removes nothing", async (_label, completed) => {
+    const { deps, calls } = fakeDeps({ rpc: { begin_death_evidence_submission: begun() }, service: { complete_death_evidence_submission: completed } });
+    await submitDeathEvidence(deps, input);
+    expect(calls.put).toEqual([`cases/${CASE}/${SUB}`]);              // positive control: a copy WAS written
+    expect(calls.removed).toEqual([]);
+  });
+
+  it("a failed copy write is abandoned, and nothing is removed", async () => {
+    const { deps, calls } = fakeDeps({ rpc: { begin_death_evidence_submission: begun() }, put: false, service: { abandon_death_evidence_submission: { data: true, error: null } } });
+    expect((await submitDeathEvidence(deps, input)).status).toBe(502);
+    expect([calls.put.length, calls.removed.length]).toEqual([1, 0]);
   });
 
   it("an unreadable Vault object closes the attempt and copies nothing", async () => {
@@ -295,3 +319,52 @@ describe("productionEvidenceFileDeps (the real default)", () => {
     for (const a of ["view_death_evidence", "sweep_death_evidence_orphans", "purge_death_evidence_case"]) expect(actions).toContain(`"${a}"`);
   });
 });
+
+// ── the only remover call is behind the gate ───────────────────────────────────────────────────────
+describe("evidence copies are removed in exactly one place, after the gate released them", () => {
+  /** Comments out (block and line), so documentation cannot satisfy or break the rule. */
+  const tsCode = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+  const CALL = /\bremoveEvidenceObject\s*\(/g;
+  const files = ["lib/deathEvidence/evidenceFiles.ts", "lib/deathEvidence/evidenceRemoval.ts", "lib/deathEvidence/wiring.ts", "api/claims/[action].ts", "api/vault/grants/[action].ts"];
+  const sites = () => files.flatMap((f) => [...tsCode(read(f)).matchAll(CALL)].map(() => f));
+
+  it("the scan set exists and is nonempty", () => {
+    for (const f of files) expect(read(f).length).toBeGreaterThan(100);
+  });
+  it("positive control: the matcher sees a call, in code, and ignores one in a comment", () => {
+    expect([...tsCode("await deps.removeEvidenceObject(name);").matchAll(CALL)]).toHaveLength(1);
+    expect([...tsCode("// deps.removeEvidenceObject(name)\n/* removeEvidenceObject(x) */").matchAll(CALL)]).toHaveLength(0);
+  });
+  it("exactly one call site, in evidenceRemoval.ts, after `removable !== true` is skipped", () => {
+    expect(sites()).toEqual(["lib/deathEvidence/evidenceRemoval.ts"]);
+    expect(sites()).toEqual(sites());                                // stateless: same answer twice
+    const body = tsCode(read("lib/deathEvidence/evidenceRemoval.ts"));
+    const gate = body.indexOf('"authorize_death_evidence_removal"'), skip = body.indexOf("row.removable !== true"), call = body.search(CALL);
+    expect(gate).toBeGreaterThan(0);
+    expect(skip).toBeGreaterThan(gate);
+    expect(call).toBeGreaterThan(skip);
+  });
+});
+
+describe("0079 does not need 0070", () => {
+  it("the pause test never asks about a privilege on a routine that may not exist", () => {
+    const m = code(read(MIGRATION));
+    const fn = m.slice(m.indexOf("create or replace function public.death_evidence_removal_paused()"));
+    const body = fn.slice(fn.indexOf("as $function$") + "as $function$".length, fn.indexOf("$function$;"));
+    expect(body.length).toBeGreaterThan(40);                         // the body was found
+    expect(body).toMatch(/case when to_regprocedure\('public\.authorize_storage_removal\(text\[\]\)'\) is null then true/);
+    expect(body).not.toMatch(/\bor\b/i);
+    // the oid form only: a TEXT signature as the second argument raises when the routine is absent
+    expect(body).not.toMatch(/has_function_privilege\(\s*'[^']*'\s*,\s*'public\.authorize_storage_removal/);
+    expect(body).toMatch(/has_function_privilege\(\s*'service_role'\s*,\s*to_regprocedure\(/);
+  });
+  it("0079 grants, revokes or calls nothing on any 0070 object", () => {
+    const m = code(read(MIGRATION));
+    for (const o of ["storage_orphan_claims", "storage_removal_authorizations", "select_storage_purge_batch", "authorize_owner_purge",
+                     "claim_orphan_storage_objects", "record_storage_purge_outcome", "authorize_purge", "list_orphan_storage_objects", "storage_deletion_outbox"]) {
+      expect(m.includes(o), o).toBe(false);
+    }
+    expect([...m.matchAll(/authorize_storage_removal/g)]).toHaveLength(2);  // the two to_regprocedure probes, and nothing else
+  });
+});
+
