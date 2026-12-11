@@ -1,5 +1,5 @@
 -- RESUME advance instructions after db/hotfix/after_release_suspend.sql. Source only; applied to no database.
--- Restores the two owner routines to clients and 0078's resolver text exactly. Changes no row. Every
+-- Restores the two owner routines to clients, the two server steps to the service role, and 0078's resolver text exactly. Changes no row. Every
 -- instruction that was live before the suspension is live again, under the same record. One transaction.
 do $guard$
 begin
@@ -12,6 +12,8 @@ $guard$;
 
 grant execute on function public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer) to authenticated;
 grant execute on function public.authorize_after_release_file_view_confirm(uuid) to authenticated;
+grant execute on function public.attest_after_release_file_view(uuid, text) to service_role;
+grant execute on function public.complete_after_release_file_view(uuid, text) to service_role;
 
 create or replace function public.file_open_resolve(p_user_id uuid, p_document_id uuid)
  returns table (opener text, approval_id uuid, grant_id uuid, estate_id uuid, storage_path text,

@@ -4,7 +4,12 @@
 -- database half of a rollback that keeps consent and history:
 --   · no table is dropped, no row is updated or deleted — every instruction, confirmation, open attempt
 --     and audit event stays exactly as it is;
---   · no new instruction can be started or confirmed (the two owner routines are closed to clients);
+--   · NO NEW DIALOG CAN START: the owner routine that opens one is closed to clients;
+--   · A DIALOG PREPARED BEFORE THE SUSPENSION CANNOT COMPLETE: the owner's confirm gate is closed to
+--     clients AND the two server steps (attest, complete) are closed to the service role, so a request
+--     that had already passed the gate cannot finish either. The prepared row is NOT spent: it stays
+--     pending and simply expires — unless the feature is resumed inside its ten minutes, when it is
+--     usable again. The owner can spend it at once by withdrawing (below);
 --   · an instruction no longer opens a file (the resolver's instruction branch answers nothing);
 --   · the owner can still WITHDRAW, and still sees "instructed" in the state read;
 --   · owners and 0072's immediate approvals open exactly as before.
@@ -21,6 +26,8 @@ $guard$;
 
 revoke execute on function public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer) from authenticated;
 revoke execute on function public.authorize_after_release_file_view_confirm(uuid) from authenticated;
+revoke execute on function public.attest_after_release_file_view(uuid, text) from service_role;
+revoke execute on function public.complete_after_release_file_view(uuid, text) from service_role;
 
 -- 0078's resolver, same signature and result columns, with the instruction branch closed.
 create or replace function public.file_open_resolve(p_user_id uuid, p_document_id uuid)

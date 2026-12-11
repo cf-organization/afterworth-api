@@ -509,6 +509,55 @@ grant  execute on function public.document_file_view_state(uuid) to authenticate
 ```
 
 
+## Diagnosing a failed `preflight-0078` (read-only, any database)
+
+`preflight-0078` answers with one number. When that number is not `0`, this block says WHICH
+prerequisite is missing: one row per prerequisite, with the same predicates the preflight uses (a
+function by name in `public`, a table by `to_regclass`, the column through `information_schema`). It
+reads catalogs only, tolerates every object being absent, and changes nothing. The number of `missing`
+rows among 1–18 equals the preflight's first column; row 19 is its third.
+
+```sql
+-- inventory-0078 (read-only)
+with need(n, kind, object) as (values
+  (1,  'function', 'file_open_resolve'),            (2,  'function', 'authorize_document_file_open'),
+  (3,  'function', 'release_document_file_open'),   (4,  'function', 'document_file_view_hints'),
+  (5,  'function', 'document_file_view_state'),     (6,  'function', 'file_view_take_locks'),
+  (7,  'function', 'file_view_owner_is'),           (8,  'function', 'file_view_audit'),
+  (9,  'function', 'document_grantable'),           (10, 'function', 'estate_lifecycle_state'),
+  (11, 'function', 'is_estate_owner'),              (12, 'function', 'write_audit'),
+  (13, 'table',    'document_file_open_attempts'),  (14, 'table',    'document_file_view_approvals'),
+  (15, 'table',    'documents'),                    (16, 'table',    'access_grants'),
+  (17, 'table',    'upload_policy'),                (18, 'column',   'documents.file_version')
+), seen as (
+  select need.n, need.kind, need.object,
+         case need.kind
+           when 'function' then exists (select 1 from pg_proc p join pg_namespace ns on ns.oid = p.pronamespace
+                                         where ns.nspname = 'public' and p.proname = need.object)
+           when 'table'    then to_regclass('public.' || need.object) is not null
+           when 'column'   then exists (select 1 from information_schema.columns c where c.table_schema = 'public'
+                                         and c.table_name = split_part(need.object, '.', 1)
+                                         and c.column_name = split_part(need.object, '.', 2))
+         end as ok
+    from need
+)
+select n, kind, 'public.' || object as object, 'present' as expected,
+       case when ok then 'present' else 'missing' end as actual,
+       case when ok then 'present' else 'missing' end as status
+  from seen
+union all
+select 19, 'setting', 'default_transaction_isolation', 'read committed',
+       current_setting('default_transaction_isolation'),
+       case when current_setting('default_transaction_isolation') = 'read committed' then 'present' else 'missing' end
+ order by 1;
+```
+
+Where each prerequisite comes from, in this repository: rows 1–8, 13, 14 and 18 are created by
+`0072_20261201_vault_file_viewing.sql`; rows 9–12 and 15 by the bootstrap (`60_functions.sql`,
+`30_tables.sql`; `document_grantable` first by `0002`); row 16 by `0002`; row 17 by `0032` (re-stated by
+`0065`). A missing row names an object, not a remedy: which migration to apply is decided from the whole
+inventory, never from the count.
+
 ## 0080 — a dialog is opened under the estate lock
 
 **Invariant.** Once a change to the grant, the document, the estate's owner or the estate's lifecycle
@@ -521,18 +570,162 @@ eligibility returned inside its ten minutes. `db/migrations/0080_…_after_relea
 re-creates that one routine so it takes the lock and reads everything again after it. Nothing else
 changes: no table, row, trigger, privilege or result column. 0078's file is not edited.
 
-Apply 0080 after 0078 on every database, as one transaction. It refuses without 0078.
-
 `npm run verify:after-release-dialog-ordering` stages the overlap with two sessions for seven
-invalidating changes, for both starting states, and fails without 0080 (`--without-fix`).
+invalidating changes, for both starting states, and fails without 0080 (`--without-fix`). It also
+executes every block below, read from this file, against a throwaway database.
+
+### Runbook for 0080 — non-production first
+
+**1 · Preflight (read-only).** Expected before: `0 | 0 | read committed`. A first column other than `0`
+means 0078 is not there and 0080 will refuse. A second column of `1` means 0080 is already applied.
+
+```sql
+-- preflight-0080 (read-only)
+select
+  (select count(*) from (values ('public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer)'),
+                                ('public.after_release_check_binding(uuid, uuid, uuid, uuid, uuid, integer)'),
+                                ('public.file_view_take_locks(uuid)')) as need(sig)
+    where to_regprocedure(need.sig) is null)
+  + (select case when to_regclass('public.document_file_view_instruction_confirmations') is null then 1 else 0 end)
+                                                                                              as prerequisites_missing,
+  (select count(*) from pg_proc p
+    where p.oid = to_regprocedure('public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer)')
+      and regexp_replace(p.prosrc, '--[^\n]*', '', 'g') like '%perform public.file_view_take_locks(g.estate_id)%')
+                                                                                              as already_corrected,
+  current_setting('default_transaction_isolation')                                            as isolation;
+```
+
+**2 · Apply** `db/migrations/0080_20261211_after_release_dialog_ordering.sql` as one transaction. It
+refuses without 0078 (`0080_prerequisite_missing`) and may be applied twice.
+
+**3 · Postcheck (read-only).** `postcheck-0078` cannot tell the corrected routine from the original:
+both have the same name, signature, result and privileges, so it prints the same fourteen numbers
+before and after. This block reads the routine's body, with comments removed.
+
+Expected after 0080: `1 | 1 | 2 | 1 | 1 | 0 | 1 | 1`. The original 0078 routine prints
+`1 | 0 | 1 | 0 | 1 | 0 | 1 | 1`.
+
+```sql
+-- postcheck-0080 (read-only)
+with f as (
+  select p.oid, p.prosecdef, regexp_replace(p.prosrc, '--[^\n]*', '', 'g') as body
+    from pg_proc p
+   where p.oid = to_regprocedure('public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer)')
+), at as (
+  select f.*,
+         position('public.after_release_check_binding(' in body)                              as first_check,
+         position('perform public.file_view_take_locks(g.estate_id)' in body)                 as lock_at,
+         position('insert into public.document_file_view_instruction_confirmations' in body)  as insert_at
+    from f
+)
+select
+  (select count(*) from at)                                                                   as routine,
+  (select count(*) from at where lock_at > 0)                                                 as takes_estate_lock,
+  (select coalesce(sum((length(body) - length(replace(body, 'public.after_release_check_binding(', '')))
+                       / length('public.after_release_check_binding(')), 0)::int from at)     as binding_checks,
+  (select count(*) from at
+    where first_check > 0 and lock_at > first_check and insert_at > lock_at
+      and position('public.after_release_check_binding(' in substr(body, lock_at)) > 0
+      and lock_at + position('public.after_release_check_binding(' in substr(body, lock_at)) < insert_at)
+                                                                                              as check_lock_check_insert,
+  (select count(*) from at where has_function_privilege('authenticated', oid, 'execute'))     as caller_authenticated,
+  (select count(*) from at, unnest(array['anon', 'service_role', 'public']) as r(role)
+    where has_function_privilege(r.role, at.oid, 'execute'))                                  as other_callers,
+  (select count(*) from at where prosecdef)                                                   as security_definer,
+  (select count(*) from at where pg_get_function_result(oid) like '%confirmation_id uuid%already_instructed boolean%expires_at timestamp with time zone%')
+                                                                                              as result_unchanged;
+```
+
+This is a reading of source text. What proves the behaviour is the two-session verifier above.
+
+**4 · Cutover — when the fix is FULLY effective.** Applying 0080 does not end what the old routine
+already started:
+
+- a dialog opened before 0080 is still pending for up to ten minutes and completes as before. That is
+  intended — but one of them may be the kind 0080 exists to stop (opened during an invalidating change);
+- a call to the old routine that was already running when 0080 committed finishes with the old body,
+  and writes its confirmation AFTER 0080 is in place;
+- a transaction that called the old routine and has not committed yet shows no row at all until it does.
+
+So "0080 applied" and "no dialog created under the old behaviour can still complete" are two different
+moments. The second is established by this block, run as a role that can see every session:
+
+```sql
+-- cutover-0080 (read-only)
+with fn as (
+  select p.xmin as fn_xid,
+         regexp_replace(p.prosrc, '--[^\n]*', '', 'g') like '%perform public.file_view_take_locks(g.estate_id)%' as corrected
+    from pg_proc p
+   where p.oid = to_regprocedure('public.begin_after_release_file_view(uuid, uuid, uuid, uuid, integer)')
+), s as (
+  select count(*) filter (where a.backend_xmin is not null
+                            and age(a.backend_xmin) >= (select age(fn_xid) from fn))            as old_calls_possibly_running,
+         count(*) filter (where a.state like 'idle in transaction%')                            as open_transactions_idle
+    from pg_stat_activity a
+   where a.pid <> pg_backend_pid() and a.backend_type = 'client backend'
+), c as (
+  select count(*) as pending_unexpired, max(expires_at) as latest_pending_expiry
+    from public.document_file_view_instruction_confirmations
+   where used_at is null and expires_at > clock_timestamp()
+), me as (
+  select (current_setting('is_superuser') = 'on' or pg_has_role(current_user, 'pg_read_all_stats', 'member')) as sees_all_sessions
+)
+select clock_timestamp() as observed_at, me.sees_all_sessions,
+       s.old_calls_possibly_running, s.open_transactions_idle, c.pending_unexpired, c.latest_pending_expiry,
+       case
+         when not coalesce((select corrected from fn), false) then 'not applied: the routine is not the corrected one'
+         when not me.sees_all_sessions then 'indeterminate: this role cannot see other sessions'
+         when s.old_calls_possibly_running > 0 or s.open_transactions_idle > 0
+           then 'wait: a call that began before 0080 may still be running or uncommitted'
+         when c.pending_unexpired > 0
+           then 'wait: fully effective no later than ' || c.latest_pending_expiry::text
+         else 'fully effective'
+       end as verdict
+  from s, c, me;
+```
+
+How to read it:
+
+- `old_calls_possibly_running` counts client sessions whose current statement began before 0080
+  committed (their snapshot is not newer than the transaction that re-created the routine). It errs
+  towards waiting: while any older transaction is open, newer sessions are counted too.
+- `open_transactions_idle` counts sessions sitting inside a transaction. One of them may have called the
+  old routine and not committed. The API never does this; any that appear are looked at, not ignored.
+- Once both are `0` in ONE reading, every confirmation the old routine will ever write exists and is
+  visible. From that reading on, the old population can only shrink: the verdict names the latest moment
+  any of it can still be used (`latest_pending_expiry`, at most ten minutes after the reading). Record
+  that time. After it — or as soon as a reading says `fully effective` — nothing created under the old
+  behaviour can complete.
+- Nothing is done to make that moment come sooner. No confirmation is edited, spent or deleted by the
+  operator, no instruction is touched, and no audit row is written or removed: the operator only reads.
+- `indeterminate` is not a pass. Without sight of other sessions, wait out the longest a client
+  transaction can run on that database and then ten minutes more, and say that this is what was done.
 
 ## Suspend — switching the feature off after an owner has instructed
 
-`db/hotfix/after_release_suspend.sql` closes the two owner routines that start and confirm a dialog and
-makes the resolver's instruction branch answer nothing. It drops no table and changes no row: every
-instruction, confirmation, attempt and audit event is kept, the owner can still withdraw, and owners and
-0072 approvals open as before. `db/hotfix/after_release_resume.sql` restores 0078's resolver text exactly
-and re-opens the two routines; the same instructions are live again.
+`db/hotfix/after_release_suspend.sql` drops no table and changes no row: every instruction,
+confirmation, attempt and audit event is kept, and owners and 0072 approvals open as before. It makes
+the resolver's instruction branch answer nothing, and it closes the dialog. Two properties, separately
+tested, neither implied by the other:
 
-Rolling the API back to a build without 0078's routes has the same effect on opening without any SQL:
-that build refuses an `instruction` opener.
+- **No new dialog can start.** `begin_after_release_file_view` is closed to clients.
+- **A dialog prepared before the suspension cannot complete.** The owner's confirm gate is closed to
+  clients, and the two server steps (`attest_…`, `complete_…`) are closed to the service role, so a
+  confirm request that had already passed the gate cannot finish either. Closing only the client gate
+  would leave the completing step executable.
+
+A prepared dialog is **paused, not spent**: its row stays pending and expires on its own clock. If the
+feature is resumed inside those ten minutes, that dialog completes. To make sure one never does, the
+owner withdraws, or the suspension is kept for ten minutes. A call already executing when the
+suspension commits finishes; the `cutover-0080` reading shows whether one is.
+
+**The owner can still withdraw while suspended** (`withdraw_after_release_file_view` is untouched):
+before release it ends the instruction (`owner_withdrew`, audited) and spends every dialog outstanding
+for that grant; after release it is refused, exactly as when not suspended.
+
+`db/hotfix/after_release_resume.sql` restores 0078's resolver text and all four privileges exactly; the
+same instructions are live again.
+
+Through HTTP the suspended routes answer a server error rather than a tailored message; that surface
+was not rehearsed. Rolling the API back to a build without 0078's routes closes opening without any
+SQL: that build refuses an `instruction` opener.
