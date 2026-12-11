@@ -116,6 +116,13 @@ jobs:
       - name: After-release file view (container)
         run: npm run verify:after-release-file-view
 
+      # Migration 0080 — a dialog for an advance instruction is opened under the estate lock. TWO sessions:
+      # one holds an invalidating change open while the owner opens a dialog. Run for both starting states
+      # (0078 already applied with a live instruction; 0072 only), with the c648b2ae API library executed
+      # against the migrated database and the suspend/resume hotfix rehearsed. Exits 2 without Docker.
+      - name: After-release dialog ordering (container, two sessions)
+        run: npm run verify:after-release-dialog-ordering
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:

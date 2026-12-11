@@ -269,6 +269,10 @@ select
 **4 · Rollback.** Removes everything 0078 added and restores 0072's five routines verbatim. Attempts
 authorized by an instruction are deleted (their audit events remain). Every instruction is lost.
 
+> **Only before any owner has created an instruction.** Once
+> `select count(*) from public.document_file_view_instructions` is not `0`, this block destroys recorded
+> consent and must not be used. Use **Suspend** below instead.
+
 ```sql
 -- rollback-0078
 -- Removes everything 0078 added and restores 0072's open path EXACTLY as 0072 wrote it.
@@ -503,3 +507,32 @@ $function$;
 revoke execute on function public.document_file_view_state(uuid) from public, anon, service_role;
 grant  execute on function public.document_file_view_state(uuid) to authenticated;
 ```
+
+
+## 0080 — a dialog is opened under the estate lock
+
+**Invariant.** Once a change to the grant, the document, the estate's owner or the estate's lifecycle
+invalidates a pending confirmation, restoring eligibility must not make that confirmation usable again.
+
+0078 as applied did not hold this when the two overlapped: every invalidating path takes the estate lock
+and spends the confirmations it can see, but `begin_after_release_file_view` created its confirmation
+without that lock. A dialog opened while the change was uncommitted survived it, and completed if
+eligibility returned inside its ten minutes. `db/migrations/0080_…_after_release_dialog_ordering.sql`
+re-creates that one routine so it takes the lock and reads everything again after it. Nothing else
+changes: no table, row, trigger, privilege or result column. 0078's file is not edited.
+
+Apply 0080 after 0078 on every database, as one transaction. It refuses without 0078.
+
+`npm run verify:after-release-dialog-ordering` stages the overlap with two sessions for seven
+invalidating changes, for both starting states, and fails without 0080 (`--without-fix`).
+
+## Suspend — switching the feature off after an owner has instructed
+
+`db/hotfix/after_release_suspend.sql` closes the two owner routines that start and confirm a dialog and
+makes the resolver's instruction branch answer nothing. It drops no table and changes no row: every
+instruction, confirmation, attempt and audit event is kept, the owner can still withdraw, and owners and
+0072 approvals open as before. `db/hotfix/after_release_resume.sql` restores 0078's resolver text exactly
+and re-opens the two routines; the same instructions are live again.
+
+Rolling the API back to a build without 0078's routes has the same effect on opening without any SQL:
+that build refuses an `instruction` opener.

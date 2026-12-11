@@ -13,7 +13,8 @@
     "verify:inviter-privacy": "node scripts/verifyInviterNamePrivacy.mjs",
     "verify:live-file-protection": "node scripts/verifyLiveFileProtection.mjs",
     "verify:vault-file-viewing": "node scripts/verifyVaultFileViewing.mjs",
-    "verify:after-release-file-view": "node scripts/verifyAfterReleaseFileView.mjs"
+    "verify:after-release-file-view": "node scripts/verifyAfterReleaseFileView.mjs",
+    "verify:after-release-dialog-ordering": "node scripts/verifyAfterReleaseDialogOrdering.mjs --state nonprod && node scripts/verifyAfterReleaseDialogOrdering.mjs --state production"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.106.2",
