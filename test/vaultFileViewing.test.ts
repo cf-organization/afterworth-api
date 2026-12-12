@@ -490,21 +490,23 @@ describe("allowing a person to view the file — the owner presents the referenc
   });
 });
 
-describe("★ who may attest — the server connection states facts, and only these three", () => {
-  it("the closed list is exactly the digest attestation, the completion and the release", () => {
-    expect([...ATTESTING_ROUTINES].sort()).toEqual(["attest_document_file_view_confirmation", "complete_document_file_view_allow", "release_document_file_open"]);
+describe("★ who may attest — the server connection states facts, and only these", () => {
+  // ★ 0078 adds exactly two, the after-release instruction's own digest attestation and completion —
+  //   the same two facts 0072's approval attests, for a separate record. Still a closed list.
+  it("the closed list is exactly the digest attestations, the completions and the release", () => {
+    expect([...ATTESTING_ROUTINES].sort()).toEqual(["attest_after_release_file_view", "attest_document_file_view_confirmation", "complete_after_release_file_view", "complete_document_file_view_allow", "release_document_file_open"]);
   });
 
-  it("in the library, every decision about WHO goes through `rpc` (the caller) and only the three attesting routines go through `serviceRpc`", () => {
+  it("in the library, every decision about WHO goes through `rpc` (the caller) and only the attesting routines go through `serviceRpc`", () => {
     const lib = readFileSync(new URL("../lib/vault/fileViewing.ts", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
     const asCaller = [...lib.matchAll(/(?:deps\.)?rpc\("([a-z_]+)"/g)].map((m) => m[1]).sort();
     const onServer = [...lib.matchAll(/deps\.serviceRpc\("([a-z_]+)"/g)].map((m) => m[1]).sort();
     expect(onServer).toEqual([...ATTESTING_ROUTINES].sort());
-    expect(asCaller).toEqual(["authorize_document_file_open", "authorize_document_file_view_allow", "begin_document_file_view_confirmation", "document_file_view_hints", "document_file_view_state", "turn_off_document_file_view"]);
+    expect(asCaller).toEqual(["authorize_after_release_file_view_confirm", "authorize_document_file_open", "authorize_document_file_view_allow", "begin_after_release_file_view", "begin_document_file_view_confirmation", "document_file_view_hints", "document_file_view_state", "turn_off_document_file_view", "withdraw_after_release_file_view"]);
     expect(asCaller.filter((fn) => (ATTESTING_ROUTINES as readonly string[]).includes(fn))).toEqual([]);
     // Nothing that names the person is ever sent on the server connection: the database reads it from its own row.
     for (const m of lib.matchAll(/deps\.serviceRpc\("[a-z_]+",\s*\{([^}]*)\}/g)) expect(m[1]).not.toMatch(/user|caller|owner|uid|jwt/i);
-    expect([...lib.matchAll(/deps\.serviceRpc\("[a-z_]+",\s*\{([^}]*)\}/g)].length).toBe(3);   // positive control: the three calls were found
+    expect([...lib.matchAll(/deps\.serviceRpc\("[a-z_]+",\s*\{([^}]*)\}/g)].length).toBe(5);   // positive control: the five calls were found
   });
 });
 
@@ -517,9 +519,14 @@ describe("turning it off, the owner's state, and the list hint", () => {
 
   it("the owner's state carries what a confirmation is bound to, and a non-owner gets 403 rather than an empty list", async () => {
     const row = (g: string, eligible: boolean, allowed: boolean) => ({ grant_id: g, eligible, allowed, file_version: 4, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON });
+    // ★ 0078 adds `afterRelease` to each grant; every existing key is unchanged. A row from a database
+    //   without 0078 carries no after-release columns and reads as "nothing instructed" — never true.
+    const NONE = { eligible: false, instructed: false, withdrawable: false };
     const ok = await readFileViewState(harness({ state: { data: [row(GRANT, true, true), row(OTHER_GRANT, false, false)], error: null } }).deps, DOC);
     expect(ok).toEqual({ estateId: ESTATE, documentId: DOC, fileVersion: 4, grants: [
-      { grantId: GRANT, granteeUserId: PERSON, eligible: true, allowed: true }, { grantId: OTHER_GRANT, granteeUserId: PERSON, eligible: false, allowed: false }] });
+      { grantId: GRANT, granteeUserId: PERSON, eligible: true, allowed: true, afterRelease: NONE }, { grantId: OTHER_GRANT, granteeUserId: PERSON, eligible: false, allowed: false, afterRelease: NONE }] });
+    const with78 = await readFileViewState(harness({ state: { data: [{ ...row(GRANT, false, false), after_release_eligible: true, after_release_instructed: true, after_release_withdrawable: true }, { ...row(OTHER_GRANT, false, false), after_release_eligible: "true", after_release_instructed: 1, after_release_withdrawable: null }], error: null } }).deps, DOC);
+    expect(with78 instanceof Response ? null : with78.grants.map((g) => g.afterRelease)).toEqual([{ eligible: true, instructed: true, withdrawable: true }, NONE]);   // only a real boolean true counts
     const refused = await readFileViewState(harness({ state: { data: null, error: { code: "42501", message: "not_estate_owner" } } }).deps, DOC);
     expect(refused instanceof Response && refused.status).toBe(403);
     const shapeless = await readFileViewState(harness({ state: { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 4 }], error: null } }).deps, DOC);
@@ -633,7 +640,7 @@ describe("the five route actions", () => {
 
   it("file_view_state and turn_off_file_view reach their routines", async () => {
     r.answers.document_file_view_state = { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 2, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON }], error: null };
-    expect(await (await post("file_view_state", { documentId: DOC })).json()).toEqual({ estateId: ESTATE, documentId: DOC, fileVersion: 2, grants: [{ grantId: GRANT, granteeUserId: PERSON, eligible: true, allowed: false }] });
+    expect(await (await post("file_view_state", { documentId: DOC })).json()).toEqual({ estateId: ESTATE, documentId: DOC, fileVersion: 2, grants: [{ grantId: GRANT, granteeUserId: PERSON, eligible: true, allowed: false, afterRelease: { eligible: false, instructed: false, withdrawable: false } }] });
     r.answers.turn_off_document_file_view = { data: "turned_off", error: null };
     expect(await (await post("turn_off_file_view", { grantId: GRANT })).json()).toEqual({ result: "turned_off" });
   });
@@ -643,7 +650,7 @@ describe("the five route actions", () => {
     const set = route.slice(route.indexOf("const ACTIONS = new Set(["), route.indexOf("]);", route.indexOf("const ACTIONS = new Set([")));
     const actions = [...set.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
     expect(actions).toEqual(expect.arrayContaining(["create", "list", "open_file", "prepare_file_view", "allow_file_view", "turn_off_file_view", "file_view_state"]));
-    expect(actions.length).toBe(13);
+    expect(actions.length).toBe(16);   // ★ 0078: + prepare/confirm/withdraw_after_release_file_view
     const registry = readFileSync(new URL("../lib/rateLimit.ts", import.meta.url), "utf8");
     const missing = actions.filter((a) => !new RegExp(`^\\s*vault_grants_${a}:\\s*\\{`, "m").test(registry));
     expect(missing).toEqual([]);
@@ -699,7 +706,8 @@ describe("★ a database WITHOUT migration 0072 — every byte-reading action fa
     // The two approval reads go through one helper, which reads only through the bounded reader.
     const helper = /async function digestOf\([\s\S]*?\n}\n/.exec(lib)?.[0] ?? "";
     expect(helper).toMatch(/readBounded\(deps/);
-    expect(fns.filter((m) => /digestOf\(deps/.test(m[0])).map((m) => m[1]).sort()).toEqual(["allowDocumentFileView", "prepareDocumentFileView"]);
+    // ★ 0078: the instruction's prepare and confirm attest the same digest through the same helper.
+    expect(fns.filter((m) => /digestOf\(deps/.test(m[0])).map((m) => m[1]).sort()).toEqual(["allowDocumentFileView", "confirmAfterReleaseFileView", "prepareAfterReleaseFileView", "prepareDocumentFileView"]);
     const route = readFileSync(new URL("../api/vault/grants/[action].ts", import.meta.url), "utf8");
     expect((route.match(/\/storage\/v1\/object\//g) ?? []).length).toBe(1);  // one storage read in the route file: the injected `openObject`
     expect(route).not.toMatch(/\.storage\.from\(/);

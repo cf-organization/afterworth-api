@@ -105,6 +105,24 @@ jobs:
       - name: Vault file viewing (container)
         run: npm run verify:vault-file-viewing
 
+      # Migration 0078 — the owner's advance instruction "let this person open this file after my death".
+      # Applies 0072 then 0078 to a throwaway container (aw-b3fv-<pid>), opens and verifies a death case
+      # through the real routines, walks the estate to release through the sanctioned lifecycle seam, and
+      # proves: refused at every state before release (the predicate measured at each), opened after
+      # release under the instruction and the approved version only, ended for good by a replacement,
+      # revocation, lowered tier, sealing, changed release condition or re-binding; created only while
+      # living, withdrawn only before release, by the owner only. Runs the runbook, rollback included.
+      # Exits 2 without Docker.
+      - name: After-release file view (container)
+        run: npm run verify:after-release-file-view
+
+      # Migration 0080 — a dialog for an advance instruction is opened under the estate lock. TWO sessions:
+      # one holds an invalidating change open while the owner opens a dialog. Run for both starting states
+      # (0078 already applied with a live instruction; 0072 only), with the c648b2ae API library executed
+      # against the migrated database and the suspend/resume hotfix rehearsed. Exits 2 without Docker.
+      - name: After-release dialog ordering (container, two sessions)
+        run: npm run verify:after-release-dialog-ordering
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:
