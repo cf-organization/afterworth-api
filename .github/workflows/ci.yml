@@ -123,6 +123,15 @@ jobs:
       - name: After-release dialog ordering (container, two sessions)
         run: npm run verify:after-release-dialog-ordering
 
+      # Migration 0081 — replacing a Vault file is bound to the warning the owner acknowledged. Applies 0072,
+      # 0078, 0080 and 0081 to a throwaway container (aw-rpl-<pid>) and proves: a replacement acknowledged
+      # for an out-of-date version or list of people is refused with nothing changed; a fresh one succeeds
+      # once; an installed two-argument client is refused while anyone is affected; a dialog prepared for the
+      # old version cannot authorize the new bytes. TWO sessions stage the permission and the replacement
+      # overlapping, in both orders. Runs the runbook's rollback. Exits 2 without Docker.
+      - name: Replace bound to the acknowledged warning (container, two sessions)
+        run: npm run verify:replace-acknowledged-recipients
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:
