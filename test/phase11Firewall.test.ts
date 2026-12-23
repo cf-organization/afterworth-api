@@ -317,9 +317,38 @@ describe("4 · a fiduciary designation confers capacity, never disclosure", () =
      * forbidden-vocabulary scan) and mutation-proven by five `p11i-workspace-leaks-*` classes.
      * "Capacity gates a read" is NOT the same claim as "capacity is a tier", and the distinction
      * is the entire subject of Phase 11-I.
+     *
+     * ★ WIDENED FOR MIGRATION 0074, AS THE SAME KIND OF READ. `death_evidence_read.sql` lets a
+     * fiduciary read back what is attached to THEIR case: the case status, and per attachment an id,
+     * a time and whether the caller attached it. Capacity decides who may ask; it discloses no
+     * document. A document id appears only when the Vault already shows the caller a row for that
+     * document, and a title only when the Vault shows them its real title (or it is their own
+     * upload) — one internal helper, `vault_document_disclosure`, states the Vault's rule, and
+     * capacity is never the reason. Proven by execution in scripts/verifyDeathEvidenceRead.mjs,
+     * which holds the helper to the Vault's own code for every pairing of document and category
+     * grant tier, and by its mutants ("every attachment is treated as fully disclosed", "a document
+     * uploaded by ANY fiduciary of the estate is disclosed", "the title is returned whenever
+     * can_access_document is true").
+     */
+    /**
+     * ★ WIDENED IN 0073 (ASSET LEADS), BY AN OWNER DECISION, AND IT IS THE SECOND READ.
+     * `asset_leads.sql` resolves "executor" through the same canonical predicate, and that capacity
+     * gates both actions (investigate, assign, verify, dismiss, start a recovery) and a READ: the
+     * executor sees every lead of the estate. That is the owner's decided visibility for Block 2.
+     *
+     * It does not make capacity a disclosure tier, for the same reason 11-I did not: of what the
+     * read CONTAINS. A lead is a report made after release by a person who chose to make it — not
+     * the owner's inventory, documents, grants or tiers. The read returns no submitter identity, no
+     * title of a document the executor may not see, and only an opaque id for the one asset the
+     * executor personally created. `scripts/verifyAssetLeads.mjs` asserts by execution that the
+     * executor still reads zero rows of `estate_assets`, that `get_estate_discovery` still shows
+     * the executor no inventory, and that the disclosure projections below are untouched (the next
+     * test still forbids them a designation).
      */
     expect(executorGated.map((e) => e.file).sort()).toEqual(
       [
+        "asset_leads.sql",
+        "death_evidence_read.sql",
         "death_verification.sql",
         "executor_workspace.sql",
         "preview_required_verification_level.sql",

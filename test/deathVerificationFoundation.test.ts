@@ -104,6 +104,11 @@ describe("1 · the seam is consulted by the SANCTIONED set, and only as the pred
     //   active) — is a PROCESS gate on an owner action, never on what anyone may see. It lives alone in
     //   this file so that exemption covers nothing else; see NON_DISCLOSURE_READERS below.
     "after_release_living.sql",
+    // ★ 0073. Asset leads are open only once the estate is released after verified death. The module
+    //   asks that in ONE place (`asset_leads_open`), of the canonical predicate, with the seam as its
+    //   lifecycle argument — and is held to the argument-only rule below like every disclosure
+    //   consumer. It never compares the state word and never names the lifecycle table.
+    "asset_leads.sql",
   ] as const;
 
   /** Files that legitimately WRITE or gate on the lifecycle rather than disclose from it. */
