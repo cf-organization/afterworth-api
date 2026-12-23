@@ -2,7 +2,8 @@
 /**
  * LEAD EVIDENCE TITLES FOLLOW THE VAULT — local verification (migration 0076, the Block 2 correction).
  * ════════════════════════════════════════════════════════════════════════════════════════════════
- * Builds a throwaway Postgres container from db/bootstrap + 0064–0069, 0071, 0072, 0073, 0074 and 0076,
+ * Builds a throwaway Postgres container from db/bootstrap + 0064–0069, 0071, 0072, 0073, 0074 and 0076
+ * (and 0082 before the function file is re-applied — that file carries 0082's review helper),
  * seeds SYNTHETIC people (fixed uuids, example.test addresses — nobody real), and reads the ACTUAL
  * `list_asset_leads` response as an executor and an assigned professional.
  *
@@ -257,6 +258,17 @@ try {
   //   process, so a read sees only what an earlier process COMMITTED — never the applying session's own state.
   // Sections 1–5 below then run on the database this section leaves behind.
   say('\n── F · re-applying the asset-lead function file by itself keeps the Vault title rule ──');
+  // ★ 0082 FIRST. The function file carries 0082's review helper (the Vault's own file-open decision), so the
+  //   database it is re-applied to is one that has 0082 — as any database holding that file's contents does.
+  //   What 0082 does is proven in scripts/verifyLeadConfirmationVaultOpen.mjs; here it must change that one
+  //   helper and nothing else, and every "nothing else changed" reference below is taken after it.
+  const helperMd5 = () => q(`select md5(prosrc) from pg_proc where proname = 'asset_lead_can_review_document'`);
+  const othersButHelper = () => q(`select md5(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text, '-') || p.provolatile::text || p.prosecdef::text, ',' order by p.oid::regprocedure::text)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname not in ('list_asset_leads', 'asset_lead_can_review_document')`);
+  const helper73 = helperMd5(), restBefore82 = othersButHelper(), listBefore82 = q(`select md5(prosrc) from pg_proc where proname = 'list_asset_leads'`), relationsBefore82 = relations();
+  must(exec(['-1'], readFileSync(find('0082_'), 'utf8')), '0082');
+  must(exec(['-1'], readFileSync(find('0082_'), 'utf8')), '0082 applied a second time');
+  check(helperMd5() !== helper73 && othersButHelper() === restBefore82 && q(`select md5(prosrc) from pg_proc where proname = 'list_asset_leads'`) === listBefore82 && relations() === relationsBefore82, 'F · 0082 applies twice and re-creates the review helper and NOTHING else: list_asset_leads, every other routine, and every table, privilege, policy and trigger are as they were');
+  const othersWith0082 = others();
   const fnFile = (f) => readFileSync(join(ROOT, 'db/functions', f), 'utf8');
   const bodyNow = () => q(`select md5(prosrc) from pg_proc where proname = 'list_asset_leads'`);
   const which = (m) => (m === body76 ? '0076' : m === body73 ? '0073' : 'other');
@@ -424,7 +436,7 @@ ${listSql};`);
   must(psql(`grant execute on function public.list_asset_leads(uuid) to anon, service_role;`), 'loosen the grants before re-applying');
   check(q(`select has_function_privilege('anon', 'public.list_asset_leads(uuid)', 'execute')::text`) === 'true', 'precondition: before re-applying, anon CAN execute list_asset_leads');
   must(exec(['-1'], sql0076), 're-apply after rollback');
-  check(runbookSqlRow('postcheck-0076') === POST && others() === othersBefore, 're-applying gives the same postcheck line and leaves everything else as it was');
+  check(runbookSqlRow('postcheck-0076') === POST && others() === othersWith0082, 're-applying gives the same postcheck line and leaves everything else as it was');
 } catch (e) {
   failures += 1;
   say(`  FAIL infrastructure: ${String(e.message ?? e).slice(0, 900)}`);

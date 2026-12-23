@@ -15,6 +15,11 @@
  *   X · the two-connection orderings: two verifications, two recoveries, verification vs dismissal;
  *   P · that the migration applies twice, rolls back and re-applies, from the runbook's own SQL.
  *
+ * ★ THIS IS MIGRATION 0073 AS WRITTEN, AND ONLY THROUGH 0073. Where it confirms a lead on the executor's
+ *   own claim-evidence upload (checks R2, b, and every confirmation that names DOC_EXEC), it is measuring
+ *   0073's review helper. Migration 0082 REMOVED that case: on a database with 0082 those confirmations
+ *   are refused. The rule in force is proven by scripts/verifyLeadConfirmationVaultOpen.mjs.
+ *
  * ★ IT CANNOT BE POINTED AT A REAL DATABASE. No --database-url, no project ref, no .env read; it talks
  *   only to the container it created, through `docker exec`, and removes it in `finally`.
  * ★ auth.uid() IS OVERRIDDEN TO READ A SESSION SETTING — verification-only, NOT production DDL.

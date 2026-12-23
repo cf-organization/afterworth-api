@@ -1,6 +1,7 @@
 -- ════════════════════════════════════════════════════════════════════════════════════════════════
 -- ASSET LEADS — a survivor's report that the estate may hold something, until an executor verifies it.
--- Migration 0073, with its list_asset_leads REPLACED IN PLACE by the current one (migration 0076).
+-- Migration 0073, with its list_asset_leads (migration 0076) and its asset_lead_can_review_document
+-- (migration 0082) each REPLACED IN PLACE by the current one.
 -- Source of truth — re-apply on DB reset.
 --
 -- ★ list_asset_leads IS DEFINED HERE EXACTLY ONCE, AND IT IS 0076'S. 0073's own definition showed an
@@ -14,10 +15,18 @@
 --   · Re-running MIGRATION 0073 is a different thing and is NOT safe on a database that has 0076: the
 --     migration still carries its own definition. Historical migrations are not edited.
 --
+-- ★ asset_lead_can_review_document IS DEFINED HERE EXACTLY ONCE, AND IT IS 0082'S. 0073's own helper
+--   also answered true for the executor's own claim-evidence upload, which the Vault cannot open; 0082
+--   removed that case, so the helper is the Vault's own file-open decision and nothing else. This file
+--   does not carry 0073's helper anywhere, so applying it — by itself, as one batch or statement by
+--   statement, to the end or stopped partway — never brings the own-upload case back. Re-running
+--   MIGRATION 0073 would, and for that reason too is NOT safe on a database that has 0082.
+--
 -- Everything below the line is migration 0073's own text, from its first statement to its last, with
--- the prerequisite guard removed — EXCEPT its list_asset_leads section, in whose place stands migration
--- 0076's own text for that routine, unaltered. test/assetLeads.test.ts holds the whole file to byte
--- equality with those two migrations. The rule,
+-- the prerequisite guard removed — EXCEPT two sections, each replaced in place by a later migration's
+-- own text for that routine, unaltered: asset_lead_can_review_document (0082) and list_asset_leads
+-- (0076). test/assetLeads.test.ts holds the whole file to byte equality with those three migrations.
+-- The rule,
 -- who sees what, and why a designation gates this read are recorded once, at the top of the migration,
 -- and in docs/asset-leads.md.
 -- ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -222,13 +231,14 @@ as $function$
 $function$;
 revoke execute on function public.asset_lead_document_disclosed(uuid, uuid) from public, anon, authenticated, service_role;
 
--- ── asset_lead_can_review_document(document, estate, person) → boolean ──────────────────  [INTERNAL]
--- "Can this person actually READ THE FILE, under the permissions that already exist?" A title or a
--- details grant is NOT review. True only when the document belongs to the estate AND one of:
---   · 0072's own resolver would let them open it (`file_open_resolve`: a live file-view approval on an
---     eligible full-detail grant for the document's current file — or the owner);
---   · it is their OWN upload in the estate's claim-evidence folder and they are a fiduciary of the
---     estate — exactly the files the storage read policy already serves them.
+-- ── asset_lead_can_review_document(document, estate, person) → boolean, the Vault's own answer ──  [INTERNAL]
+-- "Can this person open THIS FILE through the Vault, right now?" A title or a details grant is NOT
+-- review, and neither is having uploaded the file. True only when the document belongs to the estate
+-- AND the Vault's own resolver would let this person open it (`file_open_resolve`: the owner; a live
+-- file-view approval on an eligible full-detail grant for the document's current file; or, where 0078
+-- is installed, an effective after-release instruction). There is no other case.
+-- ★ ONE ANSWER, TWO READERS. `list_asset_leads` shows it as `reviewable`; `verify_asset_lead` asks it
+--   again for every selected document while it holds 0072's estate lock.
 -- ★ A PURE CHECK. It records no open attempt, writes no audit event and consumes nothing: it calls the
 --   resolver, never `authorize_document_file_open`.
 create or replace function public.asset_lead_can_review_document(p_doc uuid, p_estate uuid, p_user uuid)
@@ -241,10 +251,7 @@ as $function$
   select exists (
     select 1 from public.documents d
      where d.id = p_doc and d.estate_id = p_estate and p_user is not null
-       and (exists (select 1 from public.file_open_resolve(p_user, d.id))
-            or (d.owner_id = p_user
-                and position('estates/' || d.estate_id::text || '/claim-evidence/' in coalesce(d.storage_path, '')) = 1
-                and public.is_estate_executor(d.estate_id, p_user))));
+       and exists (select 1 from public.file_open_resolve(p_user, d.id)));
 $function$;
 revoke execute on function public.asset_lead_can_review_document(uuid, uuid, uuid) from public, anon, authenticated, service_role;
 

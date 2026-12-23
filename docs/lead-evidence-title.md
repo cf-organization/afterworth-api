@@ -161,6 +161,11 @@ Which commands may be repeated on a database that already has 0076:
 | Migration `0073_20261202_asset_leads.sql`, by itself | **NOT SAFE.** The migration still carries its own definition: it restores the earlier routine, and a masked document's title is shown again. Historical migrations are not edited. If it has been run, apply `db/functions/asset_leads.sql` or migration 0076 straight after. |
 | The `rollback-0076` block in this runbook | Restores the earlier routine **on purpose**. |
 
+The same file also carries the review helper `asset_lead_can_review_document` once, as migration 0082
+defines it (the Vault's own file-open decision, with no own-upload case). Re-applying the file keeps that
+rule as well; re-running migration 0073 by itself restores the earlier helper and is not safe for that
+reason too.
+
 On a database without 0074's `vault_document_disclosure`, the routine `asset_leads.sql` installs refuses
 every call until `death_evidence_read.sql` is applied; it does not fall back to the earlier rule.
 

@@ -132,7 +132,9 @@ jobs:
       # nothing works before release; and — with two connections and an observed wait — that two
       # verifications, two recoveries and a verification racing a dismissal are ordered. It then runs
       # every SQL block in docs/asset-leads.md verbatim, including the rollback. Exits 2 without Docker.
-      - name: Asset leads (container)
+      # HISTORICAL: this step measures migration 0073 as written, including its own-upload review case,
+      # which migration 0082 removed. The rule in force is held by the 0082 step below. Both must pass.
+      - name: Asset leads — historical behavior at migration 0073
         run: npm run verify:asset-leads
 
       # Death-verification evidence, read back (migration 0074). Builds a throwaway Postgres from
@@ -150,7 +152,8 @@ jobs:
         run: npm run verify:death-evidence-read
 
       # Lead evidence titles follow the Vault (migration 0076, the Block 2 correction). Builds a throwaway
-      # Postgres from db/bootstrap + 0064–0069, 0071, 0072, 0073, 0074 + 0076 and reads the REAL lead list as
+      # Postgres from db/bootstrap + 0064–0069, 0071, 0072, 0073, 0074 + 0076 (and 0082 before the function
+      # file is re-applied) and reads the REAL lead list as
       # an executor and an assigned professional: every attachment is held to the Vault's own answer for the
       # same person (no row → absent; masked row → null title; full detail → title) across all 36 pairings
       # of a document and a category grant tier; a lowered grant removes the title from the whole answer and a
@@ -158,6 +161,20 @@ jobs:
       # same data before 0076 is applied. It then runs the runbook's preflight, postcheck and rollback.
       - name: Lead evidence titles (container)
         run: npm run verify:lead-evidence-title
+
+      # A lead is confirmed only on evidence the executor can open through the Vault (migration 0082). Builds
+      # a throwaway Postgres by the documented fresh install — db/bootstrap, then every migration from 0061,
+      # so 0072, 0073, 0074, 0076, 0078, 0080 and 0082 are all present — and, as the executor's own session,
+      # holds three answers together: the lead's `reviewable` flag, the Vault's open-file decision, and
+      # verify_asset_lead. The executor's own claim-evidence upload: flag false, Vault refuses, confirmation
+      # refused, lead and inventory unchanged. File viewing turned off by the owner in another session AFTER
+      # the list was read: the confirmation with the original selection is refused. One openable and one
+      # non-openable document together: refused whole. Controls: a document openable by approval, and one by
+      # an after-release instruction, each confirm exactly one asset. It then re-applies
+      # db/functions/asset_leads.sql statement by statement, as one batch and in the documented order, and
+      # requires the rule and the title masking to hold throughout. Exits 2 without Docker.
+      - name: Lead confirmation — current Vault-open rule at migration 0082
+        run: npm run verify:lead-confirmation-vault-open
 
   secret-scan:
     runs-on: ubuntu-latest

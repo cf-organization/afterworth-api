@@ -28,14 +28,23 @@ describe("source of truth", () => {
   /** Migration 0076's text for the routine, from its section line to the end of the migration. */
   const MARKER_0076 = "-- ── list_asset_leads(estate) → jsonb, with evidence titles that follow the Vault";
   const EARLIER_RULE = "asset_lead_document_disclosed(e.doc_id, l.estate_id)";
+  const migration0082 = read("db/migrations/0082_20261223_lead_confirmation_requires_vault_open.sql");
+  /** 0073's own asset_lead_can_review_document section: from its section line through its revoke. */
+  const HELPER_0073 = "-- ── asset_lead_can_review_document(document, estate, person) → boolean ─";
+  const HELPER_END = "revoke execute on function public.asset_lead_can_review_document(uuid, uuid, uuid) from public, anon, authenticated, service_role;\n";
+  /** Migration 0082's text for the helper, from its section line to the end of the migration. */
+  const MARKER_0082 = "-- ── asset_lead_can_review_document(document, estate, person) → boolean, the Vault's own answer";
+  /** The case 0082 removed: the executor's own upload in the claim-evidence folder. */
+  const OWN_UPLOAD_CASE = "/claim-evidence/";
 
   /**
-   * ★ ONE EQUALITY HOLDS THE WHOLE FILE TO TWO MIGRATIONS. The mirror is 0073's text with its
-   *   list_asset_leads section taken out and 0076's text for that routine put in its place — nothing
-   *   added, nothing else removed. A change to any retained 0073 routine, to 0076's definition, or to
-   *   where the substitution sits breaks this one comparison.
+   * ★ ONE EQUALITY HOLDS THE WHOLE FILE TO THREE MIGRATIONS. The mirror is 0073's text with two
+   *   sections taken out and a later migration's text for that routine put in each one's place:
+   *   asset_lead_can_review_document (0082's) and list_asset_leads (0076's) — nothing added, nothing
+   *   else removed. A change to any retained 0073 routine, to either later definition, or to where a
+   *   substitution sits breaks this one comparison.
    */
-  it("★ db/functions/asset_leads.sql is 0073's text below its guard, with ITS list_asset_leads section replaced in place by 0076's", () => {
+  it("★ db/functions/asset_leads.sql is 0073's text below its guard, with its review helper replaced in place by 0082's and its list_asset_leads by 0076's", () => {
     expect(migration.indexOf(MARKER)).toBeGreaterThan(0);
     expect(mirror.indexOf(MARKER)).toBeGreaterThan(0);
     const body = migration.slice(migration.indexOf(MARKER));
@@ -52,7 +61,38 @@ describe("source of truth", () => {
     const current = migration0076.slice(migration0076.indexOf(MARKER_0076));
     expect(current.length).toBeGreaterThan(3_000);
     expect(current.endsWith(SECTION_END)).toBe(true); // it ends where the removed section ended, so what follows lines up
-    expect(mirror.slice(mirror.indexOf(MARKER))).toBe(body.slice(0, from) + current + body.slice(to));
+    // The review helper: 0073's section is found once, defines that one routine, and holds the own-upload case.
+    expect(body.split(HELPER_0073).length).toBe(2);
+    expect(body.split(HELPER_END).length).toBe(2);
+    const hFrom = body.indexOf(HELPER_0073), hTo = body.indexOf(HELPER_END) + HELPER_END.length;
+    expect(hTo).toBeGreaterThan(hFrom);
+    expect(hTo).toBeLessThan(from); // the helper stands before the list, so the two substitutions do not overlap
+    const helperRemoved = body.slice(hFrom, hTo);
+    expect([...helperRemoved.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1])).toEqual(["asset_lead_can_review_document"]);
+    expect(code(helperRemoved)).toContain(OWN_UPLOAD_CASE);
+    expect(migration0082.split(MARKER_0082).length).toBe(2);
+    const helper = migration0082.slice(migration0082.indexOf(MARKER_0082));
+    expect(helper.length).toBeGreaterThan(1_000);
+    expect(helper.endsWith(HELPER_END)).toBe(true);
+    expect(mirror.slice(mirror.indexOf(MARKER))).toBe(body.slice(0, hFrom) + helper + body.slice(hTo, from) + current + body.slice(to));
+  });
+
+  /**
+   * ★ THE REVIEW HELPER IS DEFINED ONCE, AND THE OWN-UPLOAD CASE IS NOWHERE IN THE FILE'S CODE. So
+   *   re-applying the file — whole, or stopped at any statement — cannot bring that case back. Proven by
+   *   execution in scripts/verifyLeadConfirmationVaultOpen.mjs (section R); held to text here.
+   */
+  it("★ it defines asset_lead_can_review_document exactly once, as the Vault's own answer, with no own-upload case", () => {
+    const sql = code(mirror);
+    expect(code(migration)).toContain(OWN_UPLOAD_CASE); // positive control: the search CAN find the removed case, in 0073 itself
+    expect(sql).not.toContain(OWN_UPLOAD_CASE);
+    expect(sql).not.toContain("d.owner_id = p_user");
+    expect([...sql.matchAll(/create\s+(or\s+replace\s+)?function\s+public\.asset_lead_can_review_document\(/g)].length).toBe(1);
+    const start = sql.indexOf("create or replace function public.asset_lead_can_review_document(");
+    const helperBody = sql.slice(start, sql.indexOf("$function$;", start)).replace(/\s+/g, " ");
+    expect(helperBody).toContain("select exists ( select 1 from public.documents d where d.id = p_doc and d.estate_id = p_estate and p_user is not null and exists (select 1 from public.file_open_resolve(p_user, d.id)));");
+    // Inside the body there is no second case: no `or`, no details rule, no upload rule.
+    expect(helperBody.slice(helperBody.indexOf("$function$"))).not.toMatch(/\bor\b|can_access_document|is_estate_executor/);
   });
 
   /**
