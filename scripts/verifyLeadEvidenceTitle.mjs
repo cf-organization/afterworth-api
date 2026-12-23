@@ -11,6 +11,14 @@
  *   the code api/vault/documents.ts calls): no row → the attachment must be absent from the lead;
  *   a row below full detail → listed with a null title; full detail → listed with the real title.
  *
+ * ★ RE-APPLYING THE FUNCTION FILE BY ITSELF KEEPS THE RULE, EVEN STOPPED PARTWAY (section F). With 0076
+ *   installed and a document at limited detail, db/functions/asset_leads.sql is applied alone, one
+ *   statement at a time, each committed in its own session, and STOPPED at the statement that defines
+ *   list_asset_leads; another session must still read the 0076 routine and a withheld title. It is then
+ *   completed as one batch, statement by statement (read after every statement), and in the documented
+ *   three-file order. As a positive control MIGRATION 0073 re-applied alone is shown to restore the
+ *   earlier rule; that command stays unsafe.
+ *
  * ★ BEFORE AND AFTER ON THE SAME DATA. Before 0076 is applied, 0073's version is read on a document whose
  *   grant was lowered, and must SHOW the title (the defect, demonstrated); after, the same read must not.
  *   Everything in the answer apart from the evidence titles is required to be byte-identical across the
@@ -240,6 +248,87 @@ try {
   check(same(leadIn(before.exec, LEAD_C), leadIn(after.exec, LEAD_C)) && leadIn(after.exec, LEAD_C)?.evidence?.length === 0, 'a lead with no evidence is byte-identical before and after');
   const titledChanged = (b, a) => (b.leads ?? []).flatMap((l) => (l.evidence ?? []).map((e) => [l.id, e])).filter(([lid, e]) => { const x = (leadIn(a, lid)?.evidence ?? []).find((y) => y.doc_id === e.doc_id); return x && x.title !== e.title; }).length;
   check(titledChanged(before.exec, after.exec) > 0 && titledChanged(before.pro, after.pro) > 0, 'positive control: some titles DID change, for both viewers — the comparison above is not vacuous');
+
+  // ══ F · db/functions/asset_leads.sql applied BY ITSELF on a database that already has 0076 ══
+  // The file defines list_asset_leads ONCE, with 0076's text. It must keep the Vault title rule however it is
+  // applied — and wherever it is STOPPED. L is still at limited detail here: the Vault lists it for the
+  // executor under a masked name, so the earlier rule, were it ever installed, would show L's real title.
+  // ★ EVERY READ BELOW IS A SEPARATE DATABASE SESSION. `q`, `listOf` and `exec` each start their own psql
+  //   process, so a read sees only what an earlier process COMMITTED — never the applying session's own state.
+  // Sections 1–5 below then run on the database this section leaves behind.
+  say('\n── F · re-applying the asset-lead function file by itself keeps the Vault title rule ──');
+  const fnFile = (f) => readFileSync(join(ROOT, 'db/functions', f), 'utf8');
+  const bodyNow = () => q(`select md5(prosrc) from pg_proc where proname = 'list_asset_leads'`);
+  const which = (m) => (m === body76 ? '0076' : m === body73 ? '0073' : 'other');
+  const seenL = () => { const a = listOf(EXEC); return { item: (leadIn(a, LEAD_L)?.evidence ?? []).find((e) => e.doc_id === DOC_L) ?? null, raw: a.raw ?? '' }; };
+  const withheld = (v) => !!v.item && v.item.doc_id === DOC_L && v.item.title === null && !v.raw.includes(T[DOC_L]);
+  const body76 = bodyNow(), othersF = others(), relationsF = relations();
+  check(body76 !== body73 && withheld(seenL()), 'F · precondition: 0076 is installed and L is listed for the executor with its title withheld');
+
+  /** The file as the statements a client would send one at a time: split at each `;` outside quotes, dollar-quotes and comments. */
+  const statementsOf = (sql) => {
+    const out = []; let start = 0, i = 0, tag = null;
+    while (i < sql.length) {
+      if (tag) { if (sql.startsWith(tag, i)) { i += tag.length; tag = null; } else i += 1; continue; }
+      if (sql.startsWith('--', i)) { const n = sql.indexOf('\n', i); i = n < 0 ? sql.length : n; continue; }
+      if (sql.startsWith('/*', i)) { const n = sql.indexOf('*/', i); i = n < 0 ? sql.length : n + 2; continue; }
+      if (sql[i] === "'") { i += 1; while (i < sql.length) { if (sql[i] === "'" && sql[i + 1] === "'") i += 2; else if (sql[i] === "'") { i += 1; break; } else i += 1; } continue; }
+      if (sql[i] === '$') { const m = /^\$[A-Za-z_]*\$/.exec(sql.slice(i, i + 40)); if (m) { tag = m[0]; i += tag.length; continue; } }
+      if (sql[i] === ';') { out.push(sql.slice(start, i + 1)); start = i + 1; }
+      i += 1;
+    }
+    return out.filter((x) => x.replace(/--[^\n]*/g, '').trim().length > 0);
+  };
+  const stmts = statementsOf(fnFile('asset_leads.sql'));
+  const isListDef = (x) => /create\s+(or\s+replace\s+)?function\s+public\.list_asset_leads\(/.test(x.replace(/--[^\n]*/g, ''));
+  const defAt = stmts.map((x, i) => (isListDef(x) ? i : -1)).filter((i) => i >= 0);
+  check(stmts.length > 40 && stmts.join('').replace(/\s+/g, '') === fnFile('asset_leads.sql').replace(/\s+/g, '').slice(-stmts.join('').replace(/\s+/g, '').length), `F · the file was split into ${stmts.length} statements, and together they are the file's own text`);
+  check(defAt.length === 1, `F · exactly one of those statements defines list_asset_leads (statement ${defAt[0] + 1} of ${stmts.length})`);
+  /** One statement, in its own session, committed when that session ends. */
+  const one = (x) => spawnSync('docker', ['exec', '-i', CONTAINER, 'psql', '-U', 'postgres', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-f', '-'], { input: x, encoding: 'utf8' });
+
+  // I · INTERRUPTED. Statement by statement, each committed on its own, up to and including the statement that defines
+  //     list_asset_leads — the point where a file carrying 0073's definition first makes the earlier rule visible — and STOP.
+  let sent = 0, sendErr = '';
+  for (const x of stmts.slice(0, defAt[0] + 1)) { const r = one(x); if (r.status !== 0) { sendErr = errOf(r); break; } sent += 1; }
+  const stopBody = bodyNow(), stopView = seenL();
+  say(`     measured, STOPPED after statement ${sent} of ${stmts.length} (list_asset_leads just defined), read from another session: body ${which(stopBody)} · L ${JSON.stringify(stopView.item ? { title: stopView.item.title } : null)}`);
+  check(sent === defAt[0] + 1 && sendErr === '', `FI · the file was applied statement by statement and stopped after statement ${defAt[0] + 1}; the remaining ${stmts.length - defAt[0] - 1} were never sent`);
+  check(stopBody === body76, 'FI · ★ INTERRUPTED: the committed list_asset_leads, read from another session, is the 0076 body');
+  check(withheld(stopView), 'FI · ★ INTERRUPTED: the limited-detail attachment is PRESENT with its title WITHHELD, and the title is nowhere in the answer');
+  check(others() === othersF && relations() === relationsF, 'FI · INTERRUPTED: every other routine, table, privilege, policy and trigger is exactly as it was');
+
+  // 1 · COMPLETED, as one batch.
+  must(exec(['-1'], fnFile('asset_leads.sql')), 'db/functions/asset_leads.sql by itself, as one batch');
+  const f1 = seenL();
+  say(`     measured after asset_leads.sql by itself, COMPLETED (one batch): body ${which(bodyNow())} · L ${JSON.stringify(f1.item ? { title: f1.item.title } : null)}`);
+  check(bodyNow() === body76 && withheld(f1), 'F1 · ★ COMPLETED as one batch: the 0076 body, and the limited-detail attachment still present with its title withheld');
+  check(others() === othersF && relations() === relationsF, 'F1 · every other routine, table, privilege, policy and trigger is exactly as it was before this section');
+
+  // 2 · COMPLETED statement by statement — and read from another session after EVERY statement, so no stopping point is left unexamined.
+  const bad = []; let ran = 0;
+  for (const [i, x] of stmts.entries()) {
+    const r = one(x); if (r.status !== 0) { bad.push(`statement ${i + 1} failed: ${errOf(r)}`); break; }
+    ran += 1;
+    const b = bodyNow(); if (b !== body76) { bad.push(`after statement ${i + 1}: body ${which(b)}`); continue; }
+    if (!withheld(seenL())) bad.push(`after statement ${i + 1}: the title is not withheld`);
+  }
+  check(ran === stmts.length && bad.length === 0, `F2 · ★ COMPLETED statement by statement: after each of the ${stmts.length} statements the committed routine is the 0076 body and the title is withheld${bad.length ? ` — ${bad.slice(0, 3).join(' ; ')}` : ''}`);
+  check(others() === othersF && relations() === relationsF, 'F2 · and nothing else changed');
+
+  // 3 · COMPLETED, the documented order on a reset: asset_leads.sql → death_evidence_read.sql → lead_evidence_title.sql.
+  for (const f of ['asset_leads.sql', 'death_evidence_read.sql', 'lead_evidence_title.sql']) must(exec(['-1'], fnFile(f)), `db/functions/${f}`);
+  check(bodyNow() === body76 && withheld(seenL()) && others() === othersF && relations() === relationsF, 'F3 · COMPLETED three-file order: the 0076 body, the title withheld, nothing else changed');
+
+  // Positive control, and the command that STAYS unsafe: MIGRATION 0073 re-applied by itself still carries its own
+  // definition. The same reads that passed above must be able to see the earlier rule — and they do.
+  must(exec(['-1'], readFileSync(find('0073_'), 'utf8')), 're-apply migration 0073 by itself');
+  const reg = seenL();
+  say(`     measured after MIGRATION 0073 by itself: body ${which(bodyNow())} · L ${JSON.stringify(reg.item ? { title: reg.item.title } : null)}`);
+  check(bodyNow() === body73 && !!reg.item && reg.item.title === T[DOC_L], 'F · positive control: re-applying MIGRATION 0073 by itself restores the earlier body and SHOWS the masked title — that command remains unsafe');
+  must(exec(['-1'], fnFile('asset_leads.sql')), 'repair with db/functions/asset_leads.sql');
+  check(bodyNow() === body76 && withheld(seenL()) && others() === othersF && relations() === relationsF, 'F · and db/functions/asset_leads.sql by itself repairs it: the 0076 body, the title withheld, nothing else changed');
+  check(runbookSqlRow('postcheck-0076') === POST && runbookSqlRow('preflight-0076') === '0|1', 'F · the runbook postcheck and preflight read the database as 0076 applied');
 
   // ══ the Vault's own answer, for one person, beside the lead list read in the same call ══
   const V = await import(join(ROOT, 'lib/vault/documentDisclosure.ts'));

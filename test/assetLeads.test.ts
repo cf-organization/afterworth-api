@@ -20,13 +20,66 @@ const CALLABLE = [
 const INTERNAL = ["asset_lead_can_review_document", "asset_lead_document_disclosed", "asset_lead_for_action", "asset_lead_person_name", "asset_lead_relation", "asset_lead_role", "asset_leads_open", "asset_leads_take_lock"];
 
 describe("source of truth", () => {
-  it("db/functions/asset_leads.sql is the migration's own text below its prerequisite guard", () => {
-    const marker = "-- ── asset_leads ─";
-    expect(migration.indexOf(marker)).toBeGreaterThan(0);
-    expect(mirror.indexOf(marker)).toBeGreaterThan(0);
-    const body = migration.slice(migration.indexOf(marker));
+  const migration0076 = read("db/migrations/0076_20261203_lead_evidence_title.sql");
+  const MARKER = "-- ── asset_leads ─";
+  /** 0073's own list_asset_leads section: from its section line through its grant. */
+  const SECTION_0073 = "-- ── list_asset_leads(estate) → jsonb ─";
+  const SECTION_END = "grant  execute on function public.list_asset_leads(uuid) to authenticated;\n";
+  /** Migration 0076's text for the routine, from its section line to the end of the migration. */
+  const MARKER_0076 = "-- ── list_asset_leads(estate) → jsonb, with evidence titles that follow the Vault";
+  const EARLIER_RULE = "asset_lead_document_disclosed(e.doc_id, l.estate_id)";
+
+  /**
+   * ★ ONE EQUALITY HOLDS THE WHOLE FILE TO TWO MIGRATIONS. The mirror is 0073's text with its
+   *   list_asset_leads section taken out and 0076's text for that routine put in its place — nothing
+   *   added, nothing else removed. A change to any retained 0073 routine, to 0076's definition, or to
+   *   where the substitution sits breaks this one comparison.
+   */
+  it("★ db/functions/asset_leads.sql is 0073's text below its guard, with ITS list_asset_leads section replaced in place by 0076's", () => {
+    expect(migration.indexOf(MARKER)).toBeGreaterThan(0);
+    expect(mirror.indexOf(MARKER)).toBeGreaterThan(0);
+    const body = migration.slice(migration.indexOf(MARKER));
     expect(body.length).toBeGreaterThan(10_000); // positive control: there IS a body to compare
-    expect(mirror.slice(mirror.indexOf(marker))).toBe(body);
+    expect(body.split(SECTION_0073).length).toBe(2); // 0073's section line is found exactly once
+    expect(body.split(SECTION_END).length).toBe(2); // and so is its last line
+    const from = body.indexOf(SECTION_0073), to = body.indexOf(SECTION_END) + SECTION_END.length;
+    expect(to).toBeGreaterThan(from);
+    const removed = body.slice(from, to);
+    // What is taken out is 0073's definition of this one routine — it holds the earlier rule — and no other routine.
+    expect([...removed.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1])).toEqual(["list_asset_leads"]);
+    expect(code(removed)).toContain(EARLIER_RULE);
+    expect(migration0076.split(MARKER_0076).length).toBe(2); // 0076's section line is found exactly once
+    const current = migration0076.slice(migration0076.indexOf(MARKER_0076));
+    expect(current.length).toBeGreaterThan(3_000);
+    expect(current.endsWith(SECTION_END)).toBe(true); // it ends where the removed section ended, so what follows lines up
+    expect(mirror.slice(mirror.indexOf(MARKER))).toBe(body.slice(0, from) + current + body.slice(to));
+  });
+
+  /**
+   * ★ list_asset_leads IS DEFINED ONCE, SO NO STOPPING POINT INSTALLS THE EARLIER RULE. A file that
+   *   defined it twice — 0073's, then 0076's — is correct when it finishes and wrong if it is stopped
+   *   between the two. Proven by execution in scripts/verifyLeadEvidenceTitle.mjs (section F), which
+   *   stops the file at every statement and reads from another session; held to text here.
+   */
+  it("★ it defines list_asset_leads exactly once, with the Vault rule, and the earlier rule is nowhere in its code", () => {
+    const sql = code(mirror);
+    expect(code(migration)).toContain(EARLIER_RULE); // positive control: the search CAN find the earlier rule, in 0073 itself
+    expect(sql).not.toContain(EARLIER_RULE);
+    expect([...sql.matchAll(/create\s+(or\s+replace\s+)?function\s+public\.list_asset_leads\(/g)].length).toBe(1);
+    expect(sql).toContain("cross join lateral (select public.vault_document_disclosure(e.doc_id) as shown) s");
+    expect(sql).toContain("'title', case when s.shown = 'title' then d.title else null end,");
+    expect(sql).toContain("and s.shown in ('row', 'title')), '[]'::jsonb))");
+  });
+
+  it("every other 0073 routine is still created by the file, once each, with its privileges", () => {
+    const created = [...mirror.matchAll(/create or replace function public\.([a-z_]+)\(/g)].map((m) => m[1]).sort();
+    expect(created).toEqual([...CALLABLE, ...INTERNAL].sort());
+    const sql = code(mirror);
+    for (const fn of CALLABLE) {
+      expect(sql, fn).toMatch(new RegExp(`revoke execute on function public\\.${fn}\\([^)]*\\) from public, anon, service_role;`));
+      expect(sql, fn).toMatch(new RegExp(`grant  execute on function public\\.${fn}\\([^)]*\\) to authenticated;`));
+    }
+    for (const fn of INTERNAL) expect(sql, fn).toMatch(new RegExp(`revoke execute on function public\\.${fn}\\([^)]*\\) from public, anon, authenticated, service_role;`));
   });
 
   it("the migration creates exactly the eighteen routines the runbook names, ten callable and eight internal", () => {

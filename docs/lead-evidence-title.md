@@ -144,3 +144,27 @@ $function$;
 revoke execute on function public.list_asset_leads(uuid) from public, anon, service_role;
 grant  execute on function public.list_asset_leads(uuid) to authenticated;
 ```
+
+## Re-applying the source files
+
+`list_asset_leads` is defined twice in history: by migration 0073 with the earlier title rule, and by
+migration 0076 with the rule above. `db/functions/asset_leads.sql` carries 0073's text with that one
+routine replaced in place by 0076's, so the file defines it once and never installs the earlier rule.
+
+Which commands may be repeated on a database that already has 0076:
+
+| Command | On a database that has 0076 |
+|---|---|
+| `db/functions/asset_leads.sql`, by itself | **Safe**, to the end or stopped partway, as one batch or statement by statement. |
+| `db/functions/asset_leads.sql` → `death_evidence_read.sql` → `lead_evidence_title.sql` | **Safe.** The documented order on a reset. |
+| `db/functions/lead_evidence_title.sql`, or migration 0076, by itself | **Safe.** Re-creates the current routine. |
+| Migration `0073_20261202_asset_leads.sql`, by itself | **NOT SAFE.** The migration still carries its own definition: it restores the earlier routine, and a masked document's title is shown again. Historical migrations are not edited. If it has been run, apply `db/functions/asset_leads.sql` or migration 0076 straight after. |
+| The `rollback-0076` block in this runbook | Restores the earlier routine **on purpose**. |
+
+On a database without 0074's `vault_document_disclosure`, the routine `asset_leads.sql` installs refuses
+every call until `death_evidence_read.sql` is applied; it does not fall back to the earlier rule.
+
+`scripts/verifyLeadEvidenceTitle.mjs` (section F) executes this on a database holding a limited-detail
+document: the file stopped at the statement that defines `list_asset_leads` and read from another
+session; then completed as one batch, statement by statement with a read after every statement, and in
+the three-file order; and migration 0073 by itself, shown to regress.

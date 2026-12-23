@@ -5,7 +5,8 @@
 --
 -- Everything below the line is the migration's own text, from its first statement to its last, with
 -- the prerequisite guard removed (test/leadEvidenceTitle.test.ts holds the two to byte equality).
--- asset_leads.sql keeps 0073's text unchanged; this file's definition replaces its list_asset_leads.
+-- asset_leads.sql carries this same text in place of 0073's list_asset_leads, so that file by itself
+-- installs this definition and no other. Applying this file after it is harmless and changes nothing.
 -- ════════════════════════════════════════════════════════════════════════════════════════════════
 
 -- ── list_asset_leads(estate) → jsonb, with evidence titles that follow the Vault ─────────────────
