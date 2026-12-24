@@ -65,9 +65,11 @@ const DOCUMENTS_BUCKET = "documents";
 function fileViewingDeps(jwt: string): FileViewingDeps {
   const authed = getAuthedSupabaseClient(jwt);
   return {
-    rpc: async (fn, args) => {
-      const { data, error } = await authed.rpc(fn, args);
-      return { data, error: error ? { code: error.code, message: error.message } : null };
+    rpc: async (fn, args, opts) => {
+      // `countRows`: the database's own row count comes back beside the rows, so a list the gateway
+      // capped (200, the first N rows) can be told from a complete one.
+      const { data, error, count } = opts?.countRows ? await authed.rpc(fn, args, { count: "exact" }) : await authed.rpc(fn, args);
+      return { data, error: error ? { code: error.code, message: error.message } : null, count: count ?? null };
     },
     serviceRpc: async (fn, args) => {
       // A closed list, enforced here as well as by the type: the server connection never calls anything else.

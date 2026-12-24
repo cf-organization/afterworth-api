@@ -59,7 +59,7 @@ function harness(over: Partial<Script> = {}) {
     begin: { data: [beginRow()], error: null },
     attest: { data: true, error: null },
     gate: { data: [gateRow()], error: null },
-    state: { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 1, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON }], error: null },
+    state: { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 1, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON }], error: null, count: 1 },
     allow: { data: "allowed", error: null },
     turnOff: { data: "turned_off", error: null },
     stored: V1,
@@ -69,12 +69,13 @@ function harness(over: Partial<Script> = {}) {
   };
   const calls: string[] = [];
   const rpcArgs: Record<string, Record<string, unknown>> = {};
+  const rpcOpts: Record<string, unknown> = {};
   const io = { delivered: 0, cancelled: false, aborted: false };
   /** Which connection each routine was called on — the whole point of the attestation rule. */
   const via: Record<string, "caller" | "server"> = {};
   const deps: FileViewingDeps = {
-    rpc: async (fn, args) => {
-      calls.push(fn); rpcArgs[fn] = args; via[fn] = "caller";
+    rpc: async (fn, args, opts) => {
+      calls.push(fn); rpcArgs[fn] = args; rpcOpts[fn] = opts; via[fn] = "caller";
       switch (fn) {
         case "authorize_document_file_open": return script.authorize;
         case "begin_document_file_view_confirmation": return script.begin;
@@ -115,7 +116,7 @@ function harness(over: Partial<Script> = {}) {
     sha256Hex: async (bytes) => sha(bytes),
     readTimeoutMs: script.timeoutMs,
   };
-  return { deps, calls, rpcArgs, script, io, via };
+  return { deps, calls, rpcArgs, rpcOpts, script, io, via };
 }
 /** What `authorize_document_file_open` answers. `stored_size_bytes` is what STORAGE says the object weighs. */
 function authRow(opener: string, version: number, digest: string | null, extra: Record<string, unknown> = {}) {
@@ -517,20 +518,69 @@ describe("turning it off, the owner's state, and the list hint", () => {
     expect((await turnOffDocumentFileView(harness({ turnOff: { data: null, error: { code: "42501", message: "not_estate_owner" } } }).deps, GRANT)).status).toBe(403);
   });
 
+  const stateRow = (g: string, eligible: boolean, allowed: boolean) => ({ grant_id: g, eligible, allowed, file_version: 4, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON });
+  const AFTER_ON = { after_release_eligible: false, after_release_instructed: true, after_release_withdrawable: true };
+  /** A complete answer: the database's own row count beside the rows. */
+  const answered = (data: unknown[], count: number | null | undefined = data.length): RpcAnswer => ({ data, error: null, count });
+  const readState = (state: RpcAnswer) => readFileViewState(harness({ state }).deps, DOC);
+  const refusedAs502 = async (state: RpcAnswer) => { const out = await readState(state); return out instanceof Response ? `${out.status} ${(await out.json() as { error: string }).error}` : "ANSWERED"; };
+  const NONE = { eligible: false, instructed: false, withdrawable: false };
+
   it("the owner's state carries what a confirmation is bound to, and a non-owner gets 403 rather than an empty list", async () => {
-    const row = (g: string, eligible: boolean, allowed: boolean) => ({ grant_id: g, eligible, allowed, file_version: 4, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON });
-    // ★ 0078 adds `afterRelease` to each grant; every existing key is unchanged. A row from a database
-    //   without 0078 carries no after-release columns and reads as "nothing instructed" — never true.
-    const NONE = { eligible: false, instructed: false, withdrawable: false };
-    const ok = await readFileViewState(harness({ state: { data: [row(GRANT, true, true), row(OTHER_GRANT, false, false)], error: null } }).deps, DOC);
+    // ★ 0078 adds `afterRelease` to each grant; every existing key is unchanged. A database without 0078
+    //   returns NO after-release columns on any row; it has no instructions, so "nothing instructed" is a fact.
+    const ok = await readState(answered([stateRow(GRANT, true, true), stateRow(OTHER_GRANT, false, false)]));
     expect(ok).toEqual({ estateId: ESTATE, documentId: DOC, fileVersion: 4, grants: [
       { grantId: GRANT, granteeUserId: PERSON, eligible: true, allowed: true, afterRelease: NONE }, { grantId: OTHER_GRANT, granteeUserId: PERSON, eligible: false, allowed: false, afterRelease: NONE }] });
-    const with78 = await readFileViewState(harness({ state: { data: [{ ...row(GRANT, false, false), after_release_eligible: true, after_release_instructed: true, after_release_withdrawable: true }, { ...row(OTHER_GRANT, false, false), after_release_eligible: "true", after_release_instructed: 1, after_release_withdrawable: null }], error: null } }).deps, DOC);
-    expect(with78 instanceof Response ? null : with78.grants.map((g) => g.afterRelease)).toEqual([{ eligible: true, instructed: true, withdrawable: true }, NONE]);   // only a real boolean true counts
-    const refused = await readFileViewState(harness({ state: { data: null, error: { code: "42501", message: "not_estate_owner" } } }).deps, DOC);
+    const with78 = await readState(answered([{ ...stateRow(GRANT, false, false), after_release_eligible: true, after_release_instructed: true, after_release_withdrawable: true }, { ...stateRow(OTHER_GRANT, false, false), after_release_eligible: false, after_release_instructed: false, after_release_withdrawable: false }]));
+    expect(with78 instanceof Response ? null : with78.grants.map((g) => g.afterRelease)).toEqual([{ eligible: true, instructed: true, withdrawable: true }, NONE]);
+    const refused = await readState({ data: null, error: { code: "42501", message: "not_estate_owner" } });
     expect(refused instanceof Response && refused.status).toBe(403);
-    const shapeless = await readFileViewState(harness({ state: { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 4 }], error: null } }).deps, DOC);
-    expect(shapeless instanceof Response && shapeless.status).toBe(502);     // a row that cannot be bound is not shown as bindable
+    expect(await refusedAs502(answered([{ grant_id: GRANT, eligible: true, allowed: false, file_version: 4 }]))).toBe("502 upstream_unexpected_shape");     // a row that cannot be bound is not shown as bindable
+  });
+
+  it("the routine is asked for its own row count, and only this read asks", async () => {
+    const h = harness({ state: answered([]) });
+    await readFileViewState(h.deps, DOC);
+    expect(h.rpcOpts.document_file_view_state).toEqual({ countRows: true });
+  });
+
+  it("a valid EMPTY list is an answer: no grants, no file version, nobody holds a permission", async () => {
+    expect(await readState(answered([]))).toEqual({ estateId: null, documentId: DOC, fileVersion: null, grants: [] });
+  });
+
+  // ★ Each case is an answer the database did NOT give as "nobody holds a permission". Every row that is
+  //   damaged holds exactly ONE permission in truth, carried by the damaged flag — so reading the flag as
+  //   false (what this did before) would report nobody, and the owner would not be warned.
+  it.each([
+    ["success with no data", { data: null, error: null, count: 0 }],
+    ["success with an object, not a list", { data: { grants: [] }, error: null, count: 0 }],
+    ["success with a string", { data: "ok", error: null, count: 0 }],
+    ["a row that is null", answered([null])],
+    ["an approved row with no `allowed`", answered([{ ...stateRow(GRANT, true, true), ...AFTER_ON, after_release_instructed: false, allowed: undefined }])],
+    ["an approved row whose `allowed` is the string \"true\"", answered([{ ...stateRow(GRANT, true, true), allowed: "true" }])],
+    ["a row whose `eligible` is 1", answered([{ ...stateRow(GRANT, true, false), eligible: 1 }])],
+    ["an instructed row with no `after_release_instructed` (the other two present)", answered([{ ...stateRow(GRANT, false, false), ...AFTER_ON, after_release_instructed: undefined }])],
+    ["an instructed row whose `after_release_instructed` is 1", answered([{ ...stateRow(GRANT, false, false), ...AFTER_ON, after_release_instructed: 1 }])],
+    ["an after-release flag that is null", answered([{ ...stateRow(GRANT, false, false), ...AFTER_ON, after_release_withdrawable: null }])],
+    ["rows from two generations: one with the after-release columns, one without", answered([{ ...stateRow(GRANT, false, false), ...AFTER_ON }, stateRow(OTHER_GRANT, false, false)])],
+    ["★ a list SHORTER than the database's count (the gateway capped it)", answered([stateRow(GRANT, false, false), stateRow(OTHER_GRANT, false, false)], 3)],
+    ["a list longer than the database's count", answered([stateRow(GRANT, false, false)], 0)],
+    ["a list with NO row count", answered([stateRow(GRANT, false, false)], null)],
+    ["a list whose count was never reported", { data: [stateRow(GRANT, false, false)], error: null }],
+    ["an empty list with no row count", answered([], null)],
+    ["a count that is not an integer", answered([stateRow(GRANT, false, false)], 1.5)],
+  ] as [string, RpcAnswer][])("★ an unreadable or incomplete answer is refused, never read as nobody: %s", async (_name, state) => {
+    expect(await refusedAs502(state)).toBe("502 upstream_unexpected_shape");
+  });
+
+  it("precondition for the cases above — the same rows, undamaged and complete, ARE answered and DO name a holder", async () => {
+    const approved = await readState(answered([stateRow(GRANT, true, true)]));
+    expect(approved instanceof Response ? null : approved.grants.filter((g) => g.allowed).length).toBe(1);
+    const instructed = await readState(answered([{ ...stateRow(GRANT, false, false), ...AFTER_ON }]));
+    expect(instructed instanceof Response ? null : instructed.grants.filter((g) => g.afterRelease.instructed).length).toBe(1);
+    const three = await readState(answered([stateRow(GRANT, false, false), stateRow(OTHER_GRANT, false, false), stateRow(GRANT, false, true)], 3));
+    expect(three instanceof Response ? null : three.grants.length).toBe(3);
   });
 
   it("★ the hint fails closed and quietly: a database without 0072, an error or a thrown call all mean 'nothing openable'", async () => {
@@ -544,7 +594,7 @@ describe("turning it off, the owner's state, and the list hint", () => {
 
 // ── through the ROUTE ────────────────────────────────────────────────────────────────────────────
 const r = vi.hoisted(() => ({
-  rpcs: [] as { fn: string; args: Record<string, unknown> }[],
+  rpcs: [] as { fn: string; args: Record<string, unknown>; opts?: unknown }[],
   /** Calls made with the SERVICE credential, and the key each client was built with. */
   serviceRpcs: [] as { fn: string; args: Record<string, unknown>; key: string }[],
   answers: {} as Record<string, { data: unknown; error: { code: string; message: string } | null }>,
@@ -561,7 +611,7 @@ vi.mock("../lib/auth.js", () => {
     AuthError,
     verifyJwt: async () => ({ jwt: "synthetic.jwt", userId: "22222222-2222-4222-8222-222222222222" }),
     getAuthedSupabaseClient: () => ({
-      rpc: async (fn: string, args: Record<string, unknown>) => { r.rpcs.push({ fn, args }); return r.answers[fn] ?? { data: null, error: { code: "P0002", message: "file_not_available" } }; },
+      rpc: async (fn: string, args: Record<string, unknown>, opts?: unknown) => { r.rpcs.push({ fn, args, opts }); return r.answers[fn] ?? { data: null, error: { code: "P0002", message: "file_not_available" } }; },
       from: () => { throw new Error("a file-viewing action must not read or write a table directly"); },
     }),
   };
@@ -639,10 +689,30 @@ describe("the five route actions", () => {
   });
 
   it("file_view_state and turn_off_file_view reach their routines", async () => {
-    r.answers.document_file_view_state = { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 2, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON }], error: null };
+    r.answers.document_file_view_state = { data: [{ grant_id: GRANT, eligible: true, allowed: false, file_version: 2, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON }], error: null, count: 1 } as never;
     expect(await (await post("file_view_state", { documentId: DOC })).json()).toEqual({ estateId: ESTATE, documentId: DOC, fileVersion: 2, grants: [{ grantId: GRANT, granteeUserId: PERSON, eligible: true, allowed: false, afterRelease: { eligible: false, instructed: false, withdrawable: false } }] });
     r.answers.turn_off_document_file_view = { data: "turned_off", error: null };
     expect(await (await post("turn_off_file_view", { grantId: GRANT })).json()).toEqual({ result: "turned_off" });
+  });
+
+  it("★ through the route's REAL wiring: the state read asks the caller's client for an exact count, and a capped list is 502", async () => {
+    const rows = [GRANT, OTHER_GRANT].map((g) => ({ grant_id: g, eligible: true, allowed: false, file_version: 2, estate_id: ESTATE, document_id: DOC, grantee_user_id: PERSON }));
+    // What the gateway answers when it caps the routine at two rows and the database produced three.
+    r.answers.document_file_view_state = { data: rows, error: null, count: 3 } as never;
+    const capped = await post("file_view_state", { documentId: DOC });
+    expect([capped.status, await capped.json()]).toEqual([502, { error: "upstream_unexpected_shape" }]);
+    expect(r.rpcs.find((c) => c.fn === "document_file_view_state")?.opts).toEqual({ count: "exact" });
+    // The client reported no count at all (it was not asked, or could not say): refused the same way.
+    r.answers.document_file_view_state = { data: rows, error: null };
+    expect((await post("file_view_state", { documentId: DOC })).status).toBe(502);
+    // Positive control: the same two rows with a matching count ARE served.
+    r.answers.document_file_view_state = { data: rows, error: null, count: 2 } as never;
+    expect((await post("file_view_state", { documentId: DOC })).status).toBe(200);
+    // And no other routine is asked for a count.
+    r.rpcs.length = 0;
+    r.answers.turn_off_document_file_view = { data: "turned_off", error: null };
+    await post("turn_off_file_view", { grantId: GRANT });
+    expect(r.rpcs.map((c) => c.opts)).toEqual([undefined]);
   });
 
   it("★ every action the route accepts has a rate-limit bucket — an unregistered bucket fails closed and would refuse every call", () => {
