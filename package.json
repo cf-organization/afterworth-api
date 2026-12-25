@@ -18,7 +18,8 @@
     "verify:asset-leads": "node scripts/verifyAssetLeads.mjs",
     "verify:death-evidence-read": "node scripts/verifyDeathEvidenceRead.mjs",
     "verify:lead-evidence-title": "node scripts/verifyLeadEvidenceTitle.mjs",
-    "verify:lead-confirmation-vault-open": "node scripts/verifyLeadConfirmationVaultOpen.mjs"
+    "verify:lead-confirmation-vault-open": "node scripts/verifyLeadConfirmationVaultOpen.mjs",
+    "verify:recovery-claim-drafts": "node scripts/verifyRecoveryClaimDrafts.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.106.2",
