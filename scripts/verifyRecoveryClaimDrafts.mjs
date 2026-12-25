@@ -1,16 +1,27 @@
 #!/usr/bin/env node
 /**
- * RECOVERY CLAIM DRAFTS — local verification (migration 0075, stacked on 0073).
+ * RECOVERY CLAIM DRAFTS — local verification (migration 0075, as it behaves on a current database).
  * ════════════════════════════════════════════════════════════════════════════════════════════════
- * Builds a throwaway Postgres container from db/bootstrap + 0064–0069, 0071, 0072, 0073 and 0075 —
- * NOT 0074 — seeds SYNTHETIC people (fixed uuids, example.test addresses — nobody real), releases the
- * estate the way the 0073 verifier does (an `estate_lifecycle` row in state 'released'), and walks a
- * lead to a recovery through 0073's REAL routines before proving what docs/recovery-claim-drafts.md
- * says about the draft: the one gate and its one refusal, the version rule, one draft per recovery
- * under two connections, a title only for a file the caller can read now, a co-executor's attachment
- * that survives every save it is not explicitly removed by — and can only be removed by someone who can
+ * Builds a throwaway Postgres container by the repository's documented fresh install
+ * (db/bootstrap/README.md): platform shim → db/bootstrap in numeric order → EVERY db/migrations/0061+
+ * in numeric order. 0075 is therefore applied where it belongs — after 0073 and 0074, BEFORE 0076 and
+ * 0082 — and everything below is measured with 0082's review helper installed: a document can be
+ * added to a draft only if the executor can open it through the Vault NOW. Having uploaded it is not
+ * enough (0073's own-upload case, which 0075's header still describes, was removed by 0082).
+ *
+ * It seeds SYNTHETIC people (fixed uuids, example.test addresses — nobody real), releases the estate
+ * the way the 0073 verifier does (an `estate_lifecycle` row in state 'released'), and walks a lead to a
+ * recovery through 0073's REAL routines before proving what docs/recovery-claim-drafts.md says about
+ * the draft: the one gate and its one refusal, the version rule, one draft per recovery under two
+ * connections, a title only for a file the caller can read now, a co-executor's attachment that
+ * survives every save it is not explicitly removed by — and can only be removed by someone who can
  * read it — added_by_me, an audit row with no text, the estate-level list and its refusal, pure reads,
  * and that no inventory total moves.
+ *
+ * ★ BOTH SIDES OF THE ADD RULE. Every document used positively is one the executor can open through
+ *   the Vault (the owner's live file-view approval on a full-detail grant). The executor's own
+ *   claim-evidence upload — which the Vault refuses, asked INDEPENDENTLY of the draft routines — is
+ *   absent from the options, and adding it is refused with evidence_not_usable, the draft unchanged.
  *
  * ★ auth.uid() READS A SESSION SETTING — verification-only. Every call is its own psql connection,
  *   so "a new session" here is a new connection with the same person's id; no JWT is minted.
@@ -35,6 +46,8 @@ const SELF = fileURLToPath(import.meta.url);
 const ROOT = resolve(dirname(SELF), '..');
 const BOOT = join(ROOT, 'db/bootstrap');
 const MIGS = readdirSync(join(ROOT, 'db/migrations'));
+/** The documented order: every migration from 0061, by number. */
+const ORDER = MIGS.filter((f) => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) >= 61).sort();
 const find = (prefix) => { const f = MIGS.find((m) => m.startsWith(prefix)); if (!f) throw new Error(`migration ${prefix}* not found`); return join(ROOT, 'db/migrations', f); };
 const migArg = process.argv.indexOf('--migration');
 const M0075 = migArg >= 0 && process.argv[migArg + 1] ? resolve(process.argv[migArg + 1]) : find('0075_');
@@ -95,6 +108,8 @@ if (process.argv.includes('--mutants')) {
     ['options are ordered by doc id only', R('order by d.title, d.id)', 'order by d.id)')],
     // ── adding ──
     ['an add accepts a document the caller can only see the title of (can_access_document)', R(ADD_RULE, ADD_RULE.replace('where not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then', "where not (public.can_access_document(sel.doc_id) or exists (select 1 from public.documents o where o.id = sel.doc_id and o.owner_id = v_uid and o.estate_id = r.estate_id))) then"))],
+    ['an add accepts the caller\'s own upload (the exception 0082 removed, brought back for drafts)', R(ADD_RULE, ADD_RULE.replace('where not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then', "where not (public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid) or exists (select 1 from public.documents o where o.id = sel.doc_id and o.estate_id = r.estate_id and o.owner_id = v_uid))) then"))],
+    ['options offer the caller\'s own upload', R(OPT_RULE, '       and (public.asset_lead_can_review_document(d.id, r.estate_id, v_uid) or d.owner_id = v_uid)));')],
     ['an add accepts any document', R(ADD_RULE, ADD_RULE.replace('where not public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)) then', 'where false) then'))],
     ['an add accepts a document of another estate the caller can review', R(ADD_RULE, ADD_RULE.replace('public.asset_lead_can_review_document(sel.doc_id, r.estate_id, v_uid)', 'public.asset_lead_can_review_document(sel.doc_id, (select d.estate_id from public.documents d where d.id = sel.doc_id), v_uid)'))],
     ['re-adding an attached document re-stamps who added it and when', R(INSERT_TAIL, "  select dr.id, sel.doc_id, v_uid from unnest(v_add) as sel(doc_id)\n  on conflict (draft_id, doc_id) do update set added_by = excluded.added_by, added_at = clock_timestamp();")],
@@ -223,16 +238,20 @@ const U = (n) => `0a750000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const OWNER = U(1), EXEC = U(2), EXEC2 = U(3), TRUSTEE = U(4), BEN = U(5), PRO = U(6), STRANGER = U(7), OTHER_OWNER = U(8), OTHER_EXEC = U(9);
 const ESTATE = '0e750000-0000-4000-8000-000000000001', ESTATE2 = '0e750000-0000-4000-8000-000000000002';
 const D = (n) => `0d750000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const DOC_EXEC = D(1), DOC_G = D(2), DOC_V = D(3), DOC_TITLE = D(4), DOC_NEVER = D(5), DOC_FOREIGN = D(6), DOC_EXEC_FOREIGN = D(7), DOC_EXEC2 = D(8), DOC_FOREIGN_OPEN = D(9), DOC_B = D(10), DOC_SHARE = D(11), DOC_AONLY = D(12), DOC_XB = D(13);
-const XA = Array.from({ length: 14 }, (_, i) => D(40 + i));   // fourteen more of A's own uploads, for the 20-document boundary
-const TITLE = { [DOC_EXEC]: 'Harbor statement KXQ-1', [DOC_G]: 'Granted letter KXQ-2', [DOC_V]: 'Viewable deed KXQ-3', [DOC_TITLE]: 'Title-only policy KXQ-4', [DOC_NEVER]: 'Sealed will KXQ-5', [DOC_FOREIGN]: 'Other estate file KXQ-6', [DOC_EXEC_FOREIGN]: 'Own upload elsewhere KXQ-7', [DOC_EXEC2]: 'Second statement KXQ-8', [DOC_FOREIGN_OPEN]: 'Openable elsewhere KXQ-9', [DOC_B]: 'B upload KXQ-10', [DOC_SHARE]: 'Shared deed KXQ-11', [DOC_AONLY]: 'A-only note KXQ-12', [DOC_XB]: 'B second upload KXQ-13', ...Object.fromEntries(XA.map((d, i) => [d, `A extra ${i + 1} KXQ-A`])) };
+const DOC_EXEC = D(1), DOC_G = D(2), DOC_V = D(3), DOC_TITLE = D(4), DOC_NEVER = D(5), DOC_FOREIGN = D(6), DOC_EXEC_FOREIGN = D(7), DOC_EXEC2 = D(8), DOC_FOREIGN_OPEN = D(9), DOC_B = D(10), DOC_SHARE = D(11), DOC_AONLY = D(12), DOC_XB = D(13), DOC_OWN_A = D(14), DOC_OWN_B = D(15);
+const XA = Array.from({ length: 14 }, (_, i) => D(40 + i));   // fourteen more Vault documents only A can open, for the 20-document boundary
+const TITLE = { [DOC_EXEC]: 'Harbor statement KXQ-1', [DOC_G]: 'Granted letter KXQ-2', [DOC_V]: 'Viewable deed KXQ-3', [DOC_TITLE]: 'Title-only policy KXQ-4', [DOC_NEVER]: 'Sealed will KXQ-5', [DOC_FOREIGN]: 'Other estate file KXQ-6', [DOC_EXEC_FOREIGN]: 'Own upload elsewhere KXQ-7', [DOC_EXEC2]: 'Second statement KXQ-8', [DOC_FOREIGN_OPEN]: 'Openable elsewhere KXQ-9', [DOC_B]: 'B-only letter KXQ-10', [DOC_SHARE]: 'Shared deed KXQ-11', [DOC_AONLY]: 'A-only note KXQ-12', [DOC_XB]: 'B-only second letter KXQ-13', [DOC_OWN_A]: 'A own claim upload KXQ-14', [DOC_OWN_B]: 'B own claim upload KXQ-15', ...Object.fromEntries(XA.map((d, i) => [d, `A extra ${i + 1} KXQ-A`])) };
 const GRANT_G2 = '0b750000-0000-4000-8000-000000000007', GRANT_SA = '0b750000-0000-4000-8000-000000000005', GRANT_SB = '0b750000-0000-4000-8000-000000000006', GRANT_FO = '0b750000-0000-4000-8000-000000000004', GRANT_G = '0b750000-0000-4000-8000-000000000001', GRANT_V = '0b750000-0000-4000-8000-000000000002', GRANT_TITLE = '0b750000-0000-4000-8000-000000000003';
+/** A full-detail document grant with the owner's live file-view approval: what makes the Vault open a file for someone (0072). */
+const GR = (n) => `0b750000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const openFor = (doc, user, n) => `insert into public.access_grants (id, estate_id, grantee_user_id, grantee_role, document_id, category, visibility_tier, release_condition, status, granted_by_user_id) values ('${GR(n)}', '${ESTATE}', '${user}', 'beneficiary', '${doc}', null, 'full_detail', 'immediately', 'active', '${OWNER}');
+    insert into public.document_file_view_approvals (estate_id, document_id, grantee_user_id, grant_id, file_version, content_sha256, approved_by_user_id) values ('${ESTATE}', '${doc}', '${user}', '${GR(n)}', 1, '${'9'.repeat(64)}', '${OWNER}');`;
 const NO_RECOVERY = '0c750000-0000-4000-8000-000000000999', NO_ESTATE = '0e750000-0000-4000-8000-000000000999';
 let REC, REC2;
 /** The documents added only for the 20-document boundary; listed as a set where they appear, so the other expectations stay exact. */
 const BOUNDARY = new Set([...XA, D(12), D(13)]);
 const core = (docs) => (docs ?? []).map((d) => d.doc_id).filter((id) => !BOUNDARY.has(id));
-const NAMED_DOCS = { DOC_EXEC, DOC_G, DOC_V, DOC_TITLE, DOC_NEVER, DOC_FOREIGN, DOC_EXEC_FOREIGN, DOC_EXEC2, DOC_FOREIGN_OPEN, DOC_B, DOC_SHARE, DOC_AONLY, DOC_XB };
+const NAMED_DOCS = { DOC_EXEC, DOC_G, DOC_V, DOC_TITLE, DOC_NEVER, DOC_FOREIGN, DOC_EXEC_FOREIGN, DOC_EXEC2, DOC_FOREIGN_OPEN, DOC_B, DOC_SHARE, DOC_AONLY, DOC_XB, DOC_OWN_A, DOC_OWN_B };
 const NAMES = { [OWNER]: 'OWNER', [EXEC]: 'EXEC', [EXEC2]: 'EXEC2', [ESTATE]: 'ESTATE', ...Object.fromEntries(Object.entries(NAMED_DOCS).map(([k, v]) => [v, k])), ...Object.fromEntries(XA.map((d, i) => [d, `XA${i + 1}`])) };
 /** Measured output with every uuid replaced by a name (fixture) or a placeholder (generated): no id is printed. */
 const redact = (s) => String(s).replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (u) => NAMES[u] ? `<${NAMES[u]}>` : '<id>').replace(/\d{4}-\d{2}-\d{2}T[\d:.]+\+00:00/g, '<time>');
@@ -281,10 +300,12 @@ try {
   must(psql(readFileSync(join(BOOT, 'testing/PLATFORM_SHIM_NOT_PRODUCTION.sql'), 'utf8')), 'platform shim');
   const phases = readdirSync(BOOT).filter((f) => /^\d+_.*\.sql$/.test(f)).sort((a, b) => Number(a.split('_')[0]) - Number(b.split('_')[0]));
   for (const f of phases) must(psql(readFileSync(join(BOOT, f), 'utf8')), `bootstrap ${f}`);
-  // The inventory totals a draft must not move are computed by the CURRENT readers. 0074 is deliberately absent.
-  for (const p of ['0064_', '0065_', '0066_', '0067_', '0068_', '0069_', '0071_', '0072_', '0073_']) must(psql(readFileSync(find(p), 'utf8')), `migration ${p}`);
-  check(q(`select count(*) from pg_proc where proname in ('list_death_verification_evidence', 'vault_document_disclosure')`) === '0', 'the database has NO 0074 routine — what follows proves 0075 stands without it');
-  must(psql(`alter table storage.objects add column if not exists metadata jsonb, add column if not exists created_at timestamptz default now();
+  // ══ the documented fresh install, up to (not including) 0075 ══
+  // Local stand-ins for what a hosted project supplies, applied where the other verifiers apply them: just before
+  // 0073 (earlier they would trip 0063's own default-privilege guard). auth.users.raw_user_meta_data is read by
+  // 0061's new-user trigger and is absent from the test shim's users table.
+  const standIns = () => must(psql(`alter table auth.users add column if not exists raw_user_meta_data jsonb;
+    alter table storage.objects add column if not exists metadata jsonb, add column if not exists created_at timestamptz default now();
     insert into storage.buckets (id, name) values ('documents', 'documents') on conflict do nothing;
     create or replace function auth.uid() returns uuid language sql stable as $fn$ select nullif(current_setting('app.uid', true), '')::uuid $fn$;
     alter role service_role bypassrls;
@@ -292,6 +313,47 @@ try {
     --   by default. 0075's own revokes are therefore what keeps a client out — and are what is tested.
     alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role;`), 'verification overrides');
+  const applied = [];
+  const applyInOrder = (files) => { for (const f of files) { if (f.startsWith('0073_')) standIns(); must(exec(['-1'], readFileSync(join(ROOT, 'db/migrations', f), 'utf8')), `migration ${f}`); applied.push(f.slice(0, 4)); } };
+  const AT = ORDER.findIndex((f) => f.startsWith('0075_'));
+  if (AT < 0) throw new Error('migration 0075_* not found in db/migrations');
+  applyInOrder(ORDER.slice(0, AT));
+  say(`fresh install so far: ${phases.length} bootstrap phases + ${applied.join(' ')} — 0075 is next`);
+  check(['0072', '0073'].every((n) => applied.includes(n)) && applied.every((n) => n < '0075') && applied.length >= 10, `scan set: every migration below 0075 is applied first, 0072 and 0073 among them (${applied.length} migrations)`);
+
+  const firstRow = (sql) => { const r = run(undefined, sql); if (!r.ok) throw new Error(`runbook query failed: ${r.err}`); return (r.rows[0] ?? []).join(' | '); };
+  const fingerprint = () => q(`select md5(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text, '-'), ',' order by p.oid::regprocedure::text)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname not in ('asset_recovery_claim_door', 'get_asset_recovery', 'list_asset_recoveries', 'list_recovery_claim_evidence_options', 'save_recovery_claim_draft')`);
+  const tablesFp = () => q(`select md5(coalesce(string_agg(c.oid::regclass::text || c.relkind::text || coalesce(c.relacl::text, '-') || c.relrowsecurity::text, ',' order by c.oid::regclass::text), '')) || ':' || (select count(*) from pg_policies) || ':' || (select count(*) from pg_trigger where not tgisinternal) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname not like 'asset_recovery_claim_draft%'`);
+
+  // ══ P · applying 0075 ══
+  say('\n── P · 0075 applies in its place (after 0073 and 0074, before 0076), adds its five routines and two tables, and changes nothing else ──');
+  check(firstRow(runbookSql('preflight-0075')) === '0 | 0 | read committed', `the runbook preflight, before applying: ${firstRow(runbookSql('preflight-0075'))}`);
+  check(/does not exist/.test(run(EXEC, getSql(NO_RECOVERY)).err) && /does not exist/.test(run(EXEC, listSql(ESTATE)).err), 'before 0075 the reads do not exist');
+  const fpBefore = fingerprint(), tfpBefore = tablesFp();
+  const sql0075 = readFileSync(M0075, 'utf8');
+  must(exec(['-1'], sql0075), '0075 as one transaction');
+  must(exec(['-1'], sql0075), '0075 a second time');
+  const POST_EXPECTED = '2 | 2 | 0 | 0 | 1 | 5 | 4 | 0 | 0 | 1 | 0';
+  check(firstRow(runbookSql('postcheck-0075')) === POST_EXPECTED, `the runbook postcheck answers as documented: ${firstRow(runbookSql('postcheck-0075'))}`);
+  check(firstRow(runbookSql('preflight-0075')) === '0 | 7 | read committed', 'the preflight now reports 0075 as applied (five routines, two tables)');
+  check(fingerprint() === fpBefore, 'every other routine — every 0073 routine, start_asset_recovery included — is byte-identical, privileges included');
+  check(tablesFp() === tfpBefore, 'every other table, privilege, RLS setting, policy and trigger is unchanged');
+  applied.push('0075');
+
+  // ══ the rest of the documented order: everything after 0075, 0076 and 0082 among them ══
+  applyInOrder(ORDER.slice(AT + 1));
+  say(`fresh install complete: ${applied.join(' ')}`);
+  const NEED = ['0072', '0073', '0075', '0076', '0082'];
+  check(NEED.every((n) => applied.includes(n)) && NEED.every((n, i) => i === 0 || applied.indexOf(NEED[i - 1]) < applied.indexOf(n)) && applied.join() === [...applied].sort().join() && applied.length === ORDER.length,
+    `★ the documented order: all ${ORDER.length} migrations from 0061 applied by number — ${NEED.join(' → ')}, so 0075 went in BEFORE 0076 and 0082`);
+  const helperSrc = q(`select replace(p.prosrc, E'\\n', ' ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = 'asset_lead_can_review_document'`);
+  check(/file_open_resolve\(p_user, d\.id\)/.test(helperSrc) && !/claim-evidence|owner_id/.test(helperSrc) && q(`select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = 'asset_lead_can_review_document'`) === '1',
+    'the ONE installed review helper — the one 0075\'s routines call — is 0082\'s: the Vault\'s resolver, and no own-upload case');
+  check(firstRow(runbookSql('postcheck-0075')) === POST_EXPECTED, 'after the later migrations the runbook postcheck still answers as documented — nothing after 0075 changed its objects');
+  // What "everything else" is on the complete database: the reference for the rollback at the end.
+  const fpBuilt = fingerprint(), tfpBuilt = tablesFp();
+
+
   for (const [id, email, name] of [[OWNER, 'owner', 'Dana Pilot'], [EXEC, 'executor', 'Erin Executor'], [EXEC2, 'executor2', 'Ezra Executor'], [TRUSTEE, 'trustee', 'Tess Trustee'], [BEN, 'beneficiary', 'Riley Pilot'], [PRO, 'professional', 'Avery Accountant'], [STRANGER, 'stranger', 'Sam Stranger'], [OTHER_OWNER, 'other-owner', 'Olive Owner'], [OTHER_EXEC, 'other-executor', 'Omar Executor']]) {
     must(psql(`insert into auth.users (id, email, email_confirmed_at) values ('${id}', '${email}@example.test', now()) on conflict do nothing;
       insert into public.profiles (id, email, full_name) values ('${id}', '${email}@example.test', ${lit(name)}) on conflict (id) do update set full_name = excluded.full_name;`), 'user');
@@ -304,10 +366,15 @@ try {
     insert into public.estate_asset_subtype (subtype, parent_category, display_name, is_active) values ('savingsAccount', 'bankAccount', 'Savings account', true) on conflict do nothing;
     ${member(ESTATE, BEN, 'beneficiary')} ${member(ESTATE, PRO, 'professional_delegate')}
     ${designate(ESTATE, EXEC)} ${designate(ESTATE, EXEC2)} ${designate(ESTATE, TRUSTEE, 'trustee')} ${designate(ESTATE2, OTHER_EXEC, 'executor', OTHER_OWNER)}
-    ${docRow(DOC_EXEC, EXEC, { kind: 'claim-evidence' })} ${docRow(DOC_EXEC2, EXEC, { kind: 'claim-evidence' })}
+    -- EVERY document used positively below is the OWNER'S Vault document, opened for an executor by a grant and a
+    -- live file-view approval (openFor, further down). Nothing positive rests on who uploaded a file.
+    ${docRow(DOC_EXEC, OWNER)} ${docRow(DOC_EXEC2, OWNER)}
     ${docRow(DOC_G, OWNER)} ${docRow(DOC_V, OWNER)} ${docRow(DOC_TITLE, OWNER)} ${docRow(DOC_NEVER, OWNER, { sensitivity: 'sealed' })}
-    ${docRow(DOC_B, EXEC2, { kind: 'claim-evidence' })} ${docRow(DOC_SHARE, OWNER)} ${docRow(DOC_AONLY, EXEC, { kind: 'claim-evidence' })} ${docRow(DOC_XB, EXEC2, { kind: 'claim-evidence' })}
-    ${XA.map((d) => docRow(d, EXEC, { kind: 'claim-evidence' })).join(' ')}
+    ${docRow(DOC_B, OWNER)} ${docRow(DOC_SHARE, OWNER)} ${docRow(DOC_AONLY, OWNER)} ${docRow(DOC_XB, OWNER)}
+    ${XA.map((d) => docRow(d, OWNER)).join(' ')}
+    -- The NEGATIVE side: each executor's OWN upload in the estate's claim-evidence folder, with no grant and no
+    -- approval. 0073's review helper accepted exactly this; 0082's does not, and the Vault never opened it.
+    ${docRow(DOC_OWN_A, EXEC, { kind: 'claim-evidence' })} ${docRow(DOC_OWN_B, EXEC2, { kind: 'claim-evidence' })}
     ${docRow(DOC_FOREIGN, OTHER_OWNER, { estate: ESTATE2 })} ${docRow(DOC_EXEC_FOREIGN, EXEC, { estate: ESTATE2, kind: 'claim-evidence' })} ${docRow(DOC_FOREIGN_OPEN, OTHER_OWNER, { estate: ESTATE2 })}
     -- The executor can OPEN the files of DOC_G and DOC_V (full-detail document grants with the owner's live
     -- file-view approval, 0072). On DOC_TITLE they hold a full-detail grant and NO approval: the Vault shows
@@ -322,6 +389,10 @@ try {
     insert into public.document_file_view_approvals (estate_id, document_id, grantee_user_id, grant_id, file_version, content_sha256, approved_by_user_id) values
       ('${ESTATE}', '${DOC_G}', '${EXEC}', '${GRANT_G}', 1, '${'a'.repeat(64)}', '${OWNER}'),
       ('${ESTATE}', '${DOC_V}', '${EXEC}', '${GRANT_V}', 1, '${'b'.repeat(64)}', '${OWNER}');
+    -- Only A can open DOC_EXEC ("D_A"), DOC_EXEC2, DOC_AONLY and the fourteen boundary documents; only B can open
+    -- DOC_B and DOC_XB.
+    ${[DOC_EXEC, DOC_EXEC2, DOC_AONLY, ...XA].map((d, i) => openFor(d, EXEC, 100 + i)).join('\n    ')}
+    ${[DOC_B, DOC_XB].map((d, i) => openFor(d, EXEC2, 200 + i)).join('\n    ')}
     -- BOTH executors can open DOC_SHARE.
     insert into public.access_grants (id, estate_id, grantee_user_id, grantee_role, document_id, category, visibility_tier, release_condition, status, granted_by_user_id) values
       ('${GRANT_SA}', '${ESTATE}', '${EXEC}', 'beneficiary', '${DOC_SHARE}', null, 'full_detail', 'immediately', 'active', '${OWNER}'),
@@ -338,25 +409,7 @@ try {
       values ('${ESTATE}', '${OWNER}', 'bankAccount', 'savingsAccount', 'Everyday savings', 'low', 100000, 'USD');
     -- RELEASED, the way the 0073 verifier releases an estate.
     insert into public.estate_lifecycle (estate_id, state) values ('${ESTATE}', 'released'), ('${ESTATE2}', 'released');`), 'synthetic estates, people, documents, grants and approvals');
-  say(`bootstrap applied: ${phases.length} phases + 0064–0069, 0071, 0072, 0073 (no 0074)`);
 
-  const firstRow = (sql) => { const r = run(undefined, sql); if (!r.ok) throw new Error(`runbook query failed: ${r.err}`); return (r.rows[0] ?? []).join(' | '); };
-  const fingerprint = () => q(`select md5(string_agg(p.oid::regprocedure::text || md5(p.prosrc) || coalesce(p.proacl::text, '-'), ',' order by p.oid::regprocedure::text)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname not in ('asset_recovery_claim_door', 'get_asset_recovery', 'list_asset_recoveries', 'list_recovery_claim_evidence_options', 'save_recovery_claim_draft')`);
-  const tablesFp = () => q(`select md5(coalesce(string_agg(c.oid::regclass::text || c.relkind::text || coalesce(c.relacl::text, '-') || c.relrowsecurity::text, ',' order by c.oid::regclass::text), '')) || ':' || (select count(*) from pg_policies) || ':' || (select count(*) from pg_trigger where not tgisinternal) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname not like 'asset_recovery_claim_draft%'`);
-
-  // ══ P · applying 0075 ══
-  say('\n── P · 0075 applies after 0073, adds its five routines and two tables, and changes nothing else ──');
-  check(firstRow(runbookSql('preflight-0075')) === '0 | 0 | read committed', `the runbook preflight, before applying: ${firstRow(runbookSql('preflight-0075'))}`);
-  check(/does not exist/.test(run(EXEC, getSql(NO_RECOVERY)).err) && /does not exist/.test(run(EXEC, listSql(ESTATE)).err), 'before 0075 the reads do not exist');
-  const fpBefore = fingerprint(), tfpBefore = tablesFp();
-  const sql0075 = readFileSync(M0075, 'utf8');
-  must(exec(['-1'], sql0075), '0075 as one transaction');
-  must(exec(['-1'], sql0075), '0075 a second time');
-  const POST_EXPECTED = '2 | 2 | 0 | 0 | 1 | 5 | 4 | 0 | 0 | 1 | 0';
-  check(firstRow(runbookSql('postcheck-0075')) === POST_EXPECTED, `the runbook postcheck answers as documented: ${firstRow(runbookSql('postcheck-0075'))}`);
-  check(firstRow(runbookSql('preflight-0075')) === '0 | 7 | read committed', 'the preflight now reports 0075 as applied (five routines, two tables)');
-  check(fingerprint() === fpBefore, 'every other routine — every 0073 routine, start_asset_recovery included — is byte-identical, privileges included');
-  check(tablesFp() === tfpBefore, 'every other table, privilege, RLS setting, policy and trigger is unchanged');
 
   try {
   // ══ setup · lead → asset → recovery, through 0073's real routines ══
@@ -383,14 +436,32 @@ try {
   const review = (doc, uid = EXEC) => q(`select public.asset_lead_can_review_document('${doc}', '${ESTATE}', '${uid}')`);
   const canSee = (doc, uid = EXEC) => as(uid, `select public.can_access_document('${doc}')`);
   check(review(DOC_EXEC) === 't' && review(DOC_G) === 't' && review(DOC_V) === 't' && review(DOC_SHARE) === 't' && review(DOC_TITLE) === 'f' && review(DOC_NEVER) === 'f' && review(DOC_FOREIGN) === 'f' && review(DOC_B) === 'f',
-    'the fixture is what the checks assume — A (EXEC) can review DOC_EXEC, DOC_G, DOC_V and DOC_SHARE, and not DOC_TITLE, DOC_NEVER, another estate\'s, or B\'s own upload');
-  check(review(DOC_B, EXEC2) === 't' && review(DOC_SHARE, EXEC2) === 't' && review(DOC_EXEC, EXEC2) === 'f' && review(DOC_G, EXEC2) === 'f', '…and B (EXEC2) can review only their own upload DOC_B and the shared DOC_SHARE — never A\'s DOC_EXEC');
+    'the fixture is what the checks assume — A (EXEC) can review DOC_EXEC, DOC_G, DOC_V and DOC_SHARE, and not DOC_TITLE, DOC_NEVER, another estate\'s, or the document only B can open');
+  check(review(DOC_B, EXEC2) === 't' && review(DOC_SHARE, EXEC2) === 't' && review(DOC_EXEC, EXEC2) === 'f' && review(DOC_G, EXEC2) === 'f', '…and B (EXEC2) can review only DOC_B and the shared DOC_SHARE — never A\'s DOC_EXEC');
   check(canSee(DOC_TITLE) === 't' && canSee(DOC_NEVER) === 'f', '…and the canonical document rule DOES disclose DOC_TITLE to A — a title without a readable file, which a can_access_document rule would wrongly accept');
   const o0 = opts(EXEC, REC);
   say(`     measured options (A): ${redact(o0.raw)}`);
   check(keys(o0) === 'documents' && core(o0.documents).join() === [DOC_G, DOC_EXEC, DOC_EXEC2, DOC_SHARE, DOC_V].join() && o0.documents.filter((d) => BOUNDARY.has(d.doc_id)).map((d) => d.doc_id).sort().join() === [...XA, DOC_AONLY].sort().join() && o0.documents.every((d) => keys(d) === 'doc_id,title' && d.title === TITLE[d.doc_id]),
-    'options: exactly the documents A can review in this estate, ordered by title, each {doc_id, title} — the five used below in order, plus A\'s fifteen boundary uploads');
-  check(![DOC_TITLE, DOC_EXEC_FOREIGN, DOC_NEVER, DOC_B, DOC_FOREIGN_OPEN].some((d) => o0.raw.includes(TITLE[d])), 'options leave out the title-only document, the sealed one, A\'s own upload in another estate, B\'s upload, and a file A can open only in another estate');
+    'options: exactly the documents A can review in this estate, ordered by title, each {doc_id, title} — the five used below in order, plus A\'s fifteen boundary documents');
+  check(![DOC_TITLE, DOC_EXEC_FOREIGN, DOC_NEVER, DOC_B, DOC_FOREIGN_OPEN].some((d) => o0.raw.includes(TITLE[d])), 'options leave out the title-only document, the sealed one, A\'s own upload in another estate, the document only B can open, and a file A can open only in another estate');
+
+  // ══ the add rule, both sides: what the VAULT says, asked of the Vault itself ══
+  say('\n── eligibility is the Vault\'s answer: an openable document is offered; the executor\'s own upload is not ──');
+  /** The Vault's list hint for a person (0072): is this document marked openable? A pure read. */
+  const vaultHint = (doc, uid = EXEC) => as(uid, `select count(*) from public.document_file_view_hints('${ESTATE}') where document_id = '${doc}'`) === '1';
+  /** The door the app itself calls to open a file: the opener it answers with, or its refusal. */
+  const vaultDoor = (doc, uid = EXEC) => { const r = run(uid, `select opener from public.authorize_document_file_open('${doc}')`); return r.ok ? (r.rows[0]?.[0] ?? '-') : `refused:${r.err}`; };
+  const ownA = q(`select owner_id::text || '|' || storage_path from public.documents where id = '${DOC_OWN_A}'`);
+  check(ownA === `${EXEC}|estates/${ESTATE}/claim-evidence/${DOC_OWN_A}.pdf` && q(`select public.asset_lead_role('${ESTATE}', '${EXEC}')`) === 'executor' && q(`select count(*) from public.access_grants where document_id in ('${DOC_OWN_A}', '${DOC_OWN_B}')`) === '0',
+    'fixture precondition: DOC_OWN_A is uploaded BY the executor, in this estate\'s claim-evidence folder, and the executor is active — exactly what the removed exception accepted — with no grant on it');
+  const hG = vaultHint(DOC_G), dG = vaultDoor(DOC_G), hOwn = vaultHint(DOC_OWN_A), dOwn = vaultDoor(DOC_OWN_A), dOwnB = vaultDoor(DOC_OWN_B, EXEC2);
+  say(`     measured (Vault, independent of the draft routines): openable document → hint ${hG}, door ${dG} · own upload → hint ${hOwn}, door ${dOwn}`);
+  check(hG === true && dG === 'grantee', 'POSITIVE CONTROL · the Vault opens DOC_G for A: marked openable in the Vault list, and the open-file door answers as an approved recipient');
+  check(hOwn === false && dOwn === 'refused:file_not_available' && dOwnB === 'refused:file_not_available', '★ the Vault REFUSES each executor\'s own claim-evidence upload: not marked openable, and the open-file door answers file_not_available');
+  check(review(DOC_OWN_A) === 'f' && review(DOC_OWN_B, EXEC2) === 'f', '…and the review helper the draft routines call gives the same answer for both');
+  const oOwnA = opts(EXEC, REC), oOwnB = opts(EXEC2, REC);
+  check(oOwnA.raw.includes(DOC_G) && oOwnA.raw.includes(TITLE[DOC_G]), 'POSITIVE CONTROL · the openable DOC_G IS offered in A\'s options, id and title');
+  check(![DOC_OWN_A, TITLE[DOC_OWN_A], DOC_OWN_B, TITLE[DOC_OWN_B]].some((x) => oOwnA.raw.includes(x) || oOwnB.raw.includes(x)), '★ neither executor\'s own upload is offered: its id and title appear nowhere in A\'s or B\'s serialized options');
 
   // ══ the first save ══
   say('\n── A\'s first save creates v1; a new connection reads it back ──');
@@ -401,12 +472,27 @@ try {
   say(`     measured first save, A reads: ${redact(g1.raw)}`);
   check(g1.next_action === 'continue_claim_draft' && keys(g1.draft) === 'evidence,id,institution_name,request_note,updated_at,updated_by_me,version', 'next_action continue_claim_draft; the draft has exactly the documented keys');
   check(g1.draft.id === c1.draft_id && g1.draft.version === 1 && g1.draft.institution_name === 'Harbor Credit Union — Claims' && g1.draft.request_note === NOTE && g1.draft.updated_by_me === true, 'a new connection reads the same draft — text trimmed, marked as A\'s');
+  check(g1.id === REC && q(`select recovery_id from public.asset_recovery_claim_drafts where id = '${c1.draft_id}'`) === REC && q(`select count(*) from public.asset_recovery_claim_drafts`) === '1', '★ the draft is stored against, and read back on, the SAME recovery Start recovery created — one draft');
   check(g1.draft.evidence.length === 1 && keys(g1.draft.evidence[0]) === 'added_by_me,doc_id,title,usable' && g1.draft.evidence[0].doc_id === DOC_EXEC && g1.draft.evidence[0].title === TITLE[DOC_EXEC] && g1.draft.evidence[0].usable === true && g1.draft.evidence[0].added_by_me === true,
-    'D_A (A\'s own upload, sent twice) is attached once: {doc_id, title, usable: true, added_by_me: true}');
+    '★ D_A (a document A can open through the Vault, sent twice) is ADDED, once: {doc_id, title, usable: true, added_by_me: true}');
   check(list(EXEC, ESTATE).recoveries[0].next_action === 'continue_claim_draft', 'the list now says continue_claim_draft');
   const m1 = lastAudit();
   check(Object.keys(m1).sort().join() === 'added,draft_id,preserved,recovery_id,removed,result,version' && m1.added === 1 && m1.removed === 0 && m1.preserved === 0 && m1.result === 'created', `one audit row: ids, version, result and counts — added 1, removed 0, preserved 0 (${JSON.stringify({ a: m1.added, r: m1.removed, p: m1.preserved })})`);
   check(!/ZRNQ|Harbor|Claims/.test(lastAuditText()) && /ZRNQ/.test(q(`select request_note from public.asset_recovery_claim_drafts`)), '…and neither the note nor the institution name is in it (positive control: the note IS stored in the draft)');
+
+  // ══ the executor's own upload cannot be added ══
+  say('\n── an explicit attempt to add the executor\'s own upload ──');
+  const fOwn = draftRow(), auditsOwn = q(`select count(*) from public.audit_logs`);
+  const INST1 = 'Harbor Credit Union — Claims';
+  const eOwn = fullError(EXEC, saveSql(REC, 1, INST1, NOTE, [DOC_OWN_A], [])), eNoDoc = fullError(EXEC, saveSql(REC, 1, INST1, NOTE, [D(994)], []));
+  say(`     measured: ${eOwn.split('\n').join(' ⏎ ')}`);
+  check(/^ERROR:\s+P0001: evidence_not_usable$/m.test(eOwn) && !/DETAIL|HINT/.test(eOwn), '★ A adding DOC_OWN_A (A\'s own claim-evidence upload) → P0001 evidence_not_usable, no detail, no hint');
+  check(eOwn === eNoDoc, '…byte-identical to adding a document that does not exist');
+  check(save(EXEC, REC, 1, INST1, NOTE, [DOC_G, DOC_OWN_A], []).refused === 'evidence_not_usable' && save(EXEC, REC, 1, INST1, NOTE, [DOC_OWN_A, DOC_G], []).refused === 'evidence_not_usable', 'sent together with an openable document, in either order: the whole save is refused');
+  check(save(EXEC2, REC, 1, INST1, NOTE, [DOC_OWN_B], []).refused === 'evidence_not_usable', 'the co-executor\'s own upload is refused for them in the same way');
+  const gOwn = get(EXEC, REC);
+  check(draftRow() === fOwn && q(`select count(*) from public.audit_logs`) === auditsOwn && gOwn.draft.version === 1 && gOwn.draft.evidence.length === 1 && gOwn.draft.evidence[0].doc_id === DOC_EXEC,
+    '★ the stored draft is unchanged by all four attempts: same rows byte for byte, still version 1, still only D_A attached, no audit row');
 
   // ══ a · B cannot see A's document ══
   say('\n── a · a co-executor reads a document only A can open ──');
@@ -414,7 +500,7 @@ try {
   say(`     measured a (B's draft evidence): ${redact(JSON.stringify(gB.draft?.evidence))}`);
   check(gB.draft?.evidence?.length === 1 && keys(gB.draft.evidence[0]) === 'added_by_me,doc_id,title,usable' && gB.draft.evidence[0].doc_id === null && gB.draft.evidence[0].title === null && gB.draft.evidence[0].usable === false && gB.draft.evidence[0].added_by_me === false,
     'a · B reads the item as {doc_id: null, title: null, usable: false, added_by_me: false}');
-  check(core(oB.documents).join() === [DOC_B, DOC_SHARE].join() && (oB.documents ?? []).filter((d) => BOUNDARY.has(d.doc_id)).map((d) => d.doc_id).join() === DOC_XB && lB.recoveries?.[0]?.id === REC, 'a · POSITIVE CONTROL: B\'s options DO list what B can review (B\'s own upload and the shared deed), and B\'s list shows the recovery');
+  check(core(oB.documents).join() === [DOC_B, DOC_SHARE].join() && (oB.documents ?? []).filter((d) => BOUNDARY.has(d.doc_id)).map((d) => d.doc_id).join() === DOC_XB && lB.recoveries?.[0]?.id === REC, 'a · POSITIVE CONTROL: B\'s options DO list what B can review (the document only B can open and the shared deed), and B\'s list shows the recovery');
   const bText = [gB.raw, oB.raw, lB.raw].join('\n');
   check(g1.raw.includes(DOC_EXEC) && g1.raw.includes(TITLE[DOC_EXEC]), 'a · POSITIVE CONTROL: the same search finds D_A\'s id and title in A\'s response');
   check(!bText.includes(DOC_EXEC) && !bText.includes(TITLE[DOC_EXEC]), 'a · D_A\'s id and title appear NOWHERE in B\'s serialized get, options and list responses');
@@ -454,7 +540,7 @@ try {
   const itemOf = (g, doc) => g.draft.evidence.find((e) => e.doc_id === doc);
   check(itemOf(gA4, DOC_SHARE)?.added_by_me === true && itemOf(gB4, DOC_SHARE)?.added_by_me === false && itemOf(gB4, DOC_SHARE)?.usable === true && itemOf(gB4, DOC_B)?.added_by_me === true,
     'added_by_me is per caller: DOC_SHARE is A\'s for A and not for B (who can still open it); DOC_B is B\'s for B');
-  check(gA4.draft.evidence.filter((e) => e.doc_id === null).length === 1 && gA4.draft.evidence.find((e) => e.doc_id === null).added_by_me === false && !gA4.raw.includes(TITLE[DOC_B]), 'A sees B\'s upload as {null, null, usable: false, added_by_me: false}');
+  check(gA4.draft.evidence.filter((e) => e.doc_id === null).length === 1 && gA4.draft.evidence.find((e) => e.doc_id === null).added_by_me === false && !gA4.raw.includes(TITLE[DOC_B]), 'A sees the document only B can open as {null, null, usable: false, added_by_me: false}');
   const fx = draftRow();
   check(save(EXEC, REC, 4, B_INST, NOTE, [DOC_G], [DOC_G]).refused === 'evidence_conflict' && save(EXEC, REC, 4, B_INST, NOTE, [DOC_SHARE, DOC_G], [DOC_SHARE]).refused === 'evidence_conflict' && draftRow() === fx, 'the same id in add and remove → evidence_conflict (attached or not), and nothing changes');
 
@@ -662,7 +748,7 @@ try {
   // ══ the runbook's own SQL ══
   say('\n── the runbook: rollback, and applying again ──');
   must(psql(runbookSql('rollback-0075')), 'runbook rollback');
-  check(firstRow(runbookSql('preflight-0075')) === '0 | 0 | read committed' && fingerprint() === fpBefore && tablesFp() === tfpBefore, 'rollback removes the five routines and two tables and leaves every 0073 object and everything else exactly as before');
+  check(firstRow(runbookSql('preflight-0075')) === '0 | 0 | read committed' && fingerprint() === fpBuilt && tablesFp() === tfpBuilt, 'rollback removes the five routines and two tables and leaves every 0073 object and everything else on the complete database exactly as it was');
   check(q(`select count(*) from public.asset_recoveries`) === '4' && parse(as(EXEC, `select public.start_asset_recovery('${q(`select lead_id from public.asset_recoveries where id = '${REC}'`)}')`)).result === 'already_started', '…the recoveries survive, and 0073\'s start still answers already_started');
   must(exec(['-1'], sql0075), '0075 applied again after the rollback');
   check(firstRow(runbookSql('postcheck-0075')) === POST_EXPECTED, 'applying again restores the documented state');

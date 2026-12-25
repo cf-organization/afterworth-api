@@ -6,6 +6,10 @@
 -- the prerequisite guard removed (test/recoveryClaimDrafts.test.ts holds the two to byte equality). The
 -- gate, the title rule and what is never written are recorded once, at the top of the migration, and in
 -- docs/recovery-claim-drafts.md.
+--
+-- ★ WHICH DOCUMENTS ARE USABLE is decided by `asset_lead_can_review_document`, which this file does NOT
+--   define. Since migration 0082 that helper is the Vault's own file-open decision and nothing else: an
+--   executor's own claim-evidence upload no longer qualifies (the migration's header predates that).
 -- ════════════════════════════════════════════════════════════════════════════════════════════════
 
 -- ── asset_recovery_claim_drafts ─────────────────────────────────────────────────────────────────

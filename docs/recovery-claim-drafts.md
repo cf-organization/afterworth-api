@@ -10,8 +10,31 @@ project only; nothing here is authorised for production.
   `asset_leads_take_lock`, `asset_lead_can_review_document`). It changes no 0073 object — in
   particular not `start_asset_recovery`, which already answers a repeat start with the same id.
 - 0072 (vault file viewing), through 0073 and through `file_view_take_locks`.
-- **0075 does not depend on 0074** (death-verification evidence read, PR #131) and does not call
-  anything 0074 adds. The two can be applied in either order.
+- **0075 names nothing 0074 adds** (death-verification evidence read) and does not need it. On a fresh
+  database both are present and migrations apply by number: 0073, 0074, **0075**, 0076, … 0082.
+- **The review helper is 0082's.** 0075 does not define which documents are usable; it calls
+  `asset_lead_can_review_document`, and whatever definition is installed decides. Migration 0082
+  re-created that helper. See *Which documents can be added* below.
+
+## Which documents can be added
+
+**A document can be added to a draft only if the executor can open it through the Vault at that
+moment. Having uploaded the file does not qualify it.**
+
+- "Can open through the Vault" is the Vault's own decision, `file_open_resolve(person, document)`: a
+  live file-view approval from the owner on an eligible full-detail grant for the document's current
+  file, or an after-release instruction that is in effect (0078). `asset_lead_can_review_document`
+  returns that decision for a document in the recovery's estate and nothing else.
+- An executor's own upload in the estate's `claim-evidence` folder is **not** eligible on that ground:
+  the Vault does not open it, so `list_recovery_claim_evidence_options` does not offer it and
+  `save_recovery_claim_draft` refuses to add it with `evidence_not_usable`, leaving the draft as it was.
+- **History.** Migration 0075 is kept byte for byte as written, and its header still says the helper
+  accepts "0072's own open resolver, or the executor's own claim-evidence upload". That was 0073's
+  helper. **Migration 0082 removed the own-upload case from the shared helper**, for lead confirmation
+  and, because 0075 calls the same helper, for drafts. 0075's SQL was not changed and has no rule of
+  its own; there is no draft-specific helper.
+- This section is about **adding**. Nothing here adds a rule for attachments already saved in a draft:
+  a save still removes only what it names.
 
 *Revised again after owner follow-up (2026-12-03): the 20-document limit is now checked after every
 addition and removal has been authorized, never before.*
@@ -96,14 +119,14 @@ A pure read: no lock, no audit row, no file-open attempt.
   but never a hidden document's title or id.**
 
   **A title is never returned for a document the caller cannot currently review.** The title rule is
-  `asset_lead_can_review_document` — 0072's own file-open resolver, or the executor's own
-  claim-evidence upload — never `can_access_document`, which is true at tiers where the Vault itself
-  shows a masked name.
+  `asset_lead_can_review_document` — the Vault's own file-open decision, as installed by 0082 — never
+  `can_access_document`, which is true at tiers where the Vault itself shows a masked name.
 
 ## `list_recovery_claim_evidence_options(p_recovery_id uuid) → jsonb`
 
-`{ "documents": [ { "doc_id", "title" } ] }` — the recovery's estate's documents the caller can review
-now, ordered by title then `doc_id`. A pure check: no file-open attempt, no audit row.
+`{ "documents": [ { "doc_id", "title" } ] }` — the recovery's estate's documents the caller can open
+through the Vault now, ordered by title then `doc_id`. The caller's own claim-evidence uploads are not
+listed unless the Vault opens them. A pure check: no file-open attempt, no audit row.
 
 ## `save_recovery_claim_draft(...) → jsonb`
 
@@ -127,9 +150,9 @@ In order, after the gate:
 4. **Evidence:** nulls and duplicates are dropped from both arrays, then, in this order:
    - the same id in both → `evidence_conflict`;
    - 0072's per-estate file lock;
-   - **every** id to **add** must be in the recovery's estate and reviewable by the caller **now**, else
-     `evidence_not_usable` — one answer for "not reviewable", "no such document" and "another
-     estate's". Adding one already attached changes nothing about it (it keeps who added it and when);
+   - **every** id to **add** must be in the recovery's estate and openable by the caller through the
+     Vault **now**, else `evidence_not_usable` — one answer for "not openable" (the caller's own upload
+     included), "no such document" and "another estate's". Adding one already attached changes nothing about it (it keeps who added it and when);
    - **every** id to **remove** must be **currently attached and reviewable by the caller now**, else
      `evidence_not_removable` — one answer for "not attached", "not reviewable", "no such document"
      and "another estate's". A person who has lost access to a document cannot remove it, and cannot
@@ -156,14 +179,23 @@ the estate's asset count and sum, and every totals payload, are identical before
 ## Verification
 
 `npm run verify:recovery-claim-drafts` builds a throwaway local Postgres container (named `aw-b4-…`)
-from `db/bootstrap` plus 0064–0069, 0071, 0072, 0073 and 0075 — **not** 0074 — seeds synthetic
-people, releases the estate the way the 0073 verifier does (an `estate_lifecycle` row in state
-`released`), and proves each rule above by execution, including the runbook SQL below.
+by the documented fresh install — `db/bootstrap`, then **every** migration from 0061 in numeric order,
+so 0075 is applied after 0073 and 0074 and before 0076 and 0082. It seeds synthetic people, releases
+the estate the way the 0073 verifier does (an `estate_lifecycle` row in state `released`), and proves
+each rule above by execution, including the runbook SQL below.
+
+Every document it uses positively is one the executor can open through the Vault. For the add rule it
+asks the Vault directly (the list hint and the open-file door), separately from the draft routines,
+and shows both sides: an openable document is offered, added, and read back on the same recovery; the
+executor's own claim-evidence upload is refused by the Vault, absent from the options, and refused on
+an explicit add with `evidence_not_usable`, the stored draft unchanged.
+
 `--mutants` re-runs it against deliberately broken copies of 0075; every one must fail.
 
 ## Runbook — non-production only
 
-0073 is already applied on the non-production project. Paste each block as one statement batch.
+0073 must already be applied. The helper 0075 calls is whichever one the database has; with 0082
+applied it is the Vault-open rule described above. Paste each block as one statement batch.
 Nothing here is to be run against production.
 
 **1 · Preflight (read-only).** Expected: `0 | 0 | read committed`.

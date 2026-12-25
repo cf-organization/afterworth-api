@@ -3,11 +3,14 @@
  *
  * ★ WHAT THIS IS AND IS NOT. Who may call, what is returned and what is written are proven by
  *   EXECUTION on a real database by scripts/verifyRecoveryClaimDrafts.mjs. This file holds the source
- *   text to what a reviewer would otherwise re-read: the mirror is the migration; 0075 changes no 0073
- *   object and names nothing from 0074; there is no submit routine and no status but 'draft'; every
+ *   text to what a reviewer would otherwise re-read: the mirror is the migration; 0075 is unchanged since
+ *   it was written, changes no 0073 object and names nothing from 0074; it sits before 0076 and 0082 and
+ *   leaves "which documents are usable" to the shared helper 0082 defines; there is no submit routine and
+ *   no status but 'draft'; every
  *   title is decided by the review predicate, never by can_access_document; a save removes only what it
  *   names; and the audit row carries no text.
  */
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
@@ -65,10 +68,49 @@ describe("what 0075 creates, and what it never touches", () => {
     expect(sql).not.toMatch(/\b(?:insert into|update|delete from)\s+public\.(?:asset_leads|asset_lead_evidence|asset_recoveries|estate_assets|estate_asset_documents)\b/);
   });
 
-  it("does not depend on 0074", () => {
+  it("is preserved byte for byte as it was written", () => {
+    // 0075 is history. Its behaviour changed because 0082 re-created a helper it calls, not because it was edited.
+    expect(createHash("sha256").update(readFileSync(new URL("../db/migrations/0075_20261203_recovery_claim_drafts.sql", import.meta.url))).digest("hex"))
+      .toBe("0cef4872eaf675f65dbcf5c49d34cb0b00ee0aef960b546ef49b52e1f73fde2a");
+  });
+
+  it("sits in the migration order where its dependencies need it: after 0072 and 0073, before 0076 and 0082", () => {
+    const files = readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
+    const at = (n: string) => files.findIndex((f) => f.startsWith(`${n}_`));
+    for (const n of ["0072", "0073", "0075", "0076", "0082"]) expect(at(n), `migration ${n} is present`).toBeGreaterThan(-1); // the scan set is real
+    expect(files.filter((f) => f.startsWith("0075_"))).toEqual(["0075_20261203_recovery_claim_drafts.sql"]);
+    expect(at("0072")).toBeLessThan(at("0073"));
+    expect(at("0073")).toBeLessThan(at("0075"));
+    expect(at("0075")).toBeLessThan(at("0076"));
+    expect(at("0076")).toBeLessThan(at("0082"));
+    // What 0075 needs from before it: its guard names 0073's routines and 0072's lock, and refuses without them.
+    const guard = sql.slice(sql.indexOf("do $guard$"), sql.indexOf("$guard$;"));
+    for (const fn of ["asset_lead_role", "asset_leads_open", "asset_leads_take_lock", "asset_lead_can_review_document", "file_view_take_locks"]) expect(guard, fn).toContain(`('${fn}')`);
+    expect(guard).toContain("raise exception '0075_prerequisite_missing");
+    // It names nothing 0074 adds, so 0074's presence or absence is not a dependency either way.
     for (const name of ["list_death_verification_evidence", "vault_document_disclosure", "death_verification"]) expect(sql).not.toContain(name);
-    expect(readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => f.startsWith("0074_"))).toEqual([]); // this branch carries no 0074 at all
-    expect(runbook).toMatch(/does not depend on 0074/i);
+  });
+
+  it("★ what is usable is the shared review helper, which 0082 defines last — and 0075 adds no rule of its own", () => {
+    const files = readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
+    const defines = (f: string) => /create\s+(?:or\s+replace\s+)?function\s+public\.asset_lead_can_review_document\(/.test(code(read(`../db/migrations/${f}`)));
+    expect(files.filter(defines).map((f) => f.slice(0, 4))).toEqual(["0073", "0082"]); // 0075 is not among them
+    const m0082 = code(read("../db/migrations/0082_20261223_lead_confirmation_requires_vault_open.sql"));
+    const from = m0082.indexOf("create or replace function public.asset_lead_can_review_document(");
+    const helper = m0082.slice(m0082.indexOf("$function$", from), m0082.indexOf("$function$;", from)); // the body only
+    expect(helper).toContain("public.file_open_resolve(p_user, d.id)");
+    expect(helper).not.toMatch(/claim-evidence|owner_id|\bor\b/);
+    // Positive control: 0073's helper DID carry the own-upload case, so the search above can find one.
+    const m0073 = code(read("../db/migrations/0073_20261202_asset_leads.sql"));
+    expect(m0073.slice(m0073.indexOf("create or replace function public.asset_lead_can_review_document("))).toMatch(/claim-evidence/);
+    // 0075's own code has no uploader or folder rule: every usability decision is a call to the helper.
+    expect(sql).not.toMatch(/claim-evidence|owner_id|storage_path|file_open_resolve/);
+    expect((sql.match(/public\.asset_lead_can_review_document\(/g) ?? []).length).toBe(4);
+    // The current documentation says so, and says where the header's older wording comes from.
+    expect(runbook).toMatch(/only if the executor can open it through the Vault/);
+    expect(runbook).toMatch(/Having uploaded the file does not qualify it/);
+    expect(runbook).toMatch(/Migration 0082 removed the own-upload case from the shared helper/);
+    expect(runbook).not.toMatch(/or the executor's own\s+claim-evidence upload —/);
   });
 
   it("is a draft and nothing more: one status, no submit, file or send routine", () => {
