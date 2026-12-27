@@ -71,7 +71,7 @@ Two different questions are asked about a document, by two internal predicates.
 | Question | Predicate | True when |
 |---|---|---|
 | Does the Vault already disclose this document to the caller? | `asset_lead_document_disclosed(doc, estate)` | The document is in the estate, and `can_access_document(doc)` admits the caller or the caller uploaded it |
-| Can this person actually **read the file**? | `asset_lead_can_review_document(doc, estate, user)` | The document is in the estate, and either 0072's resolver `file_open_resolve(user, doc)` returns a row (a live file-view approval on an eligible full-detail grant for the current file, or the owner), or it is the person's own upload in the estate's `claim-evidence` folder and they are a fiduciary of the estate — the files the storage read policy already serves them |
+| Can this person actually **read the file**? | `asset_lead_can_review_document(doc, estate, user)` | The document is in the estate, and the Vault's resolver `file_open_resolve(user, doc)` returns a row (a live file-view approval on an eligible full-detail grant for the current file, the owner, or — with 0078 — an effective after-release instruction). **Changed by 0082:** 0073 also answered true for the person's own upload in the estate's `claim-evidence` folder; that case is removed, because the Vault cannot open such a file. |
 
 - A title or a details grant is **not** review.
 - The review check is **pure**. It calls the resolver, never `authorize_document_file_open`: it
@@ -159,9 +159,11 @@ a stranger do — so that a lead's existence is never disclosed.
 
 1. **Trustees** — see "Executor means executor" above.
 2. **What an executor can review in practice.** With no executor Vault upload (decision 7), an
-   executor can confirm only on their own claim-evidence uploads, or on a document the owner granted
-   them in full detail *and* allowed them to open before death. 0072 records no new file-view
-   approval once an estate is released.
+   executor can confirm only on a document they can open through the Vault when they confirm: one
+   the owner granted them in full detail *and* allowed them to open before death, or (0078) one the
+   owner instructed should open for them after release. 0072 records no new file-view approval once an
+   estate is released. **Decided, 0082:** the executor's own claim-evidence upload no longer counts —
+   the Vault cannot open it, so it cannot be what a confirmation relies on.
 3. **The confirmed asset is Sealed** (decision 6). Measured: a beneficiary and a professional holding
    inventory grants see no change in their inventory view after confirmation; nobody can unseal it
    after the owner's death.

@@ -45,6 +45,12 @@
  *   the response's declared length, is missing a size or exceeds the ceiling; abandoned mid-stream the
  *   moment the bytes received exceed the ceiling or the declared size; abandoned on a time limit.
  *
+ * ── the owner's advance instruction (migration 0078) ──────────────────────────────────────────
+ *   "Let <person> open this file after my death" is a SEPARATE record with the same two-step,
+ *   server-digested confirmation (prepare → confirm), and is withdrawn with `withdraw`. It is opened
+ *   through the SAME door: the resolver's third opener, 'instruction', effective only once the estate
+ *   is released. An instruction's open is bound to its digest exactly like an approval's.
+ *
  * Everything here takes its collaborators as arguments, so the response behaviour is testable without
  * a database or a bucket. The route supplies the real ones.
  */
@@ -55,6 +61,7 @@ export interface RpcAnswer { data: unknown; error: RpcError | null }
 /** The only routines `serviceRpc` may call. A closed list: the server connection states facts, nothing else. */
 export const ATTESTING_ROUTINES = [
   "attest_document_file_view_confirmation", "complete_document_file_view_allow", "release_document_file_open",
+  "attest_after_release_file_view", "complete_after_release_file_view",
 ] as const;
 export type AttestingRoutine = (typeof ATTESTING_ROUTINES)[number];
 
@@ -192,18 +199,21 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
   const path = row && typeof row.storage_path === "string" ? row.storage_path : "";
   const opener = row && typeof row.opener === "string" ? row.opener : "";
   const version = row && typeof row.file_version === "number" ? row.file_version : NaN;
-  if (!row || path.length === 0 || !Number.isInteger(version) || (opener !== "owner" && opener !== "grantee")) {
+  if (!row || path.length === 0 || !Number.isInteger(version) || (opener !== "owner" && opener !== "grantee" && opener !== "instruction")) {
     return fileNotAvailable();
   }
   const approved = typeof row.content_sha256 === "string" ? row.content_sha256 : "";
   const approvalId = typeof row.approval_id === "string" && row.approval_id.length > 0 ? row.approval_id : null;
+  const instructionId = typeof row.instruction_id === "string" && row.instruction_id.length > 0 ? row.instruction_id : null;
   // The attempt this caller's own session was just authorized for. Without one there is nothing the
   // release could be asked about — an answer from an older routine set is not served on trust.
   const attemptId = typeof row.attempt_id === "string" && row.attempt_id.length > 0 ? row.attempt_id : null;
   if (attemptId === null) return fileNotAvailable();
-  // A grantee's open is bound to ONE approval and its bytes. Neither, no read — never "serve and hope".
-  if (opener === "grantee" && (!DIGEST_RE.test(approved) || approvalId === null)) return fileNotAvailable();
-  if (opener === "owner" && approvalId !== null) return fileNotAvailable();
+  // A grantee's open is bound to ONE approval and its bytes; an instruction's to ONE instruction and its
+  // bytes (0078). Neither, no read — never "serve and hope".
+  if (opener === "grantee" && (!DIGEST_RE.test(approved) || approvalId === null || instructionId !== null)) return fileNotAvailable();
+  if (opener === "instruction" && (!DIGEST_RE.test(approved) || instructionId === null || approvalId !== null)) return fileNotAvailable();
+  if (opener === "owner" && (approvalId !== null || instructionId !== null)) return fileNotAvailable();
 
   // 2 · ONE bounded read of the authorized object.
   const read = await readBounded(deps, path, row.stored_size_bytes, ceilingOf(row));
@@ -216,7 +226,7 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
   // 3 · the digest of THE buffer that would be sent.
   const actual = await deps.sha256Hex(bytes);
   if (!DIGEST_RE.test(actual)) return fileNotAvailable();
-  if (opener === "grantee" && actual !== approved) log("open_file: stored bytes differ from the approved digest");
+  if (opener !== "owner" && actual !== approved) log("open_file: stored bytes differ from the approved digest");
 
   // 4 · the last look, immediately before the buffer is released, stated on the server connection
   //     (a signed-in client cannot record a release): THIS attempt, and the digest of THIS buffer. The
@@ -227,7 +237,7 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
   if (release.error || release.data !== true) return fileNotAvailable();
   // Belt and braces: the routine said yes to a grantee only if the digests were equal. Never send on
   // a yes that contradicts what was computed here.
-  if (opener === "grantee" && actual !== approved) return fileNotAvailable();
+  if (opener !== "owner" && actual !== approved) return fileNotAvailable();
 
   // 5 · send the SAME buffer that was read and hashed.
   const mime = typeof row.mime_type === "string" && INLINE_TYPES.has(row.mime_type) ? row.mime_type : "application/octet-stream";
@@ -245,7 +255,10 @@ export async function openDocumentFile(deps: FileViewingDeps, documentId: string
   });
 }
 
-export interface FileViewGrantState { grantId: string; granteeUserId: string; eligible: boolean; allowed: boolean }
+/** 0078: the advance instruction's state for one grant. `instructed` and the 0072 `allowed` together name
+ *  exactly the grants whose access a replacement of the file ends. */
+export interface AfterReleaseState { eligible: boolean; instructed: boolean; withdrawable: boolean }
+export interface FileViewGrantState { grantId: string; granteeUserId: string; eligible: boolean; allowed: boolean; afterRelease: AfterReleaseState }
 export interface FileViewState { estateId: string | null; documentId: string; fileVersion: number | null; grants: FileViewGrantState[] }
 
 /** Owner-only. A `Response` is a refusal; otherwise the state. */
@@ -267,7 +280,14 @@ export async function readFileViewState(deps: FileViewingDeps, documentId: strin
     }
     fileVersion = row.file_version;
     estateId = row.estate_id;
-    grants.push({ grantId: row.grant_id, granteeUserId: row.grantee_user_id, eligible: row.eligible === true, allowed: row.allowed === true });
+    grants.push({
+      grantId: row.grant_id, granteeUserId: row.grantee_user_id, eligible: row.eligible === true, allowed: row.allowed === true,
+      afterRelease: {
+        eligible: row.after_release_eligible === true,
+        instructed: row.after_release_instructed === true,
+        withdrawable: row.after_release_withdrawable === true,
+      },
+    });
   }
   return { estateId, documentId, fileVersion, grants };
 }
@@ -275,7 +295,11 @@ export async function readFileViewState(deps: FileViewingDeps, documentId: strin
 /** Exactly what the owner's confirmation is to be shown for. All five are required; none is inferred. */
 export interface PrepareInput { estateId: string; documentId: string; granteeUserId: string; grantId: string; fileVersion: number }
 
-const KNOWN_REFUSALS = ["file_view_binding_changed", "file_view_file_changed", "file_view_not_eligible", "file_view_confirmation_invalid"];
+const KNOWN_REFUSALS = [
+  "file_view_binding_changed", "file_view_file_changed", "file_view_not_eligible", "file_view_confirmation_invalid",
+  // 0078
+  "after_release_not_eligible", "after_release_not_living", "after_release_released",
+];
 
 const allowRefusal = (error: RpcError, log: (m: string) => void, where: string): Response => {
   const message = error.message ?? "";
@@ -371,6 +395,66 @@ export async function turnOffDocumentFileView(deps: FileViewingDeps, grantId: st
     return json(502, { error: "upstream_error" });
   }
   if (r.data !== "turned_off" && r.data !== "already_off") return json(502, { error: "upstream_unexpected_shape" });
+  return json(200, { result: r.data });
+}
+
+// ── the owner's advance instruction (0078) ─────────────────────────────────────────────────────
+
+/**
+ * BEFORE THE DIALOG: "let <person> open this file after my death". Opens a confirmation as the owner
+ * (ownership, the five-part binding, the estate still living, the grant qualifying, the version), reads
+ * the file, attests its digest, and returns the opaque reference the dialog will carry.
+ */
+export async function prepareAfterReleaseFileView(deps: FileViewingDeps, input: PrepareInput): Promise<Response> {
+  const log = deps.log ?? (() => undefined);
+  const gate = await deps.rpc("begin_after_release_file_view", {
+    p_estate_id: input.estateId, p_document_id: input.documentId, p_grantee_user_id: input.granteeUserId,
+    p_grant_id: input.grantId, p_file_version: input.fileVersion,
+  });
+  if (gate.error) return allowRefusal(gate.error, log, "instruction confirmation");
+  const row = firstRow(gate.data);
+  if (!row) return json(502, { error: "upstream_unexpected_shape" });
+  if (row.already_instructed === true) return json(200, { result: "already_instructed", fileVersion: input.fileVersion });
+  const ref = typeof row.confirmation_id === "string" ? row.confirmation_id : "";
+  const expiresAt = typeof row.expires_at === "string" ? row.expires_at : "";
+  if (row.already_instructed !== false || ref.length === 0 || expiresAt.length === 0
+      || typeof row.storage_path !== "string" || row.storage_path.length === 0) {
+    return json(502, { error: "upstream_unexpected_shape" });
+  }
+  const digest = await digestOf(deps, row, log, "an instruction confirmation");
+  if (digest === null) return json(502, { error: "storage_error" });
+  const attested = await deps.serviceRpc("attest_after_release_file_view", { p_confirmation_id: ref, p_content_sha256: digest });
+  if (attested.error) return allowRefusal(attested.error, log, "attest instruction");
+  if (attested.data !== true) return json(502, { error: "upstream_unexpected_shape" });
+  return json(200, { result: "ready", confirmationRef: ref, expiresAt, fileVersion: input.fileVersion });
+}
+
+/** THE OWNER CONFIRMED the instruction. The file is read again and must hash to the attested digest. */
+export async function confirmAfterReleaseFileView(deps: FileViewingDeps, confirmationRef: string): Promise<Response> {
+  const log = deps.log ?? (() => undefined);
+  const gate = await deps.rpc("authorize_after_release_file_view_confirm", { p_confirmation_id: confirmationRef });
+  if (gate.error) return allowRefusal(gate.error, log, "instruction gate");
+  const row = firstRow(gate.data);
+  if (!row) return json(502, { error: "upstream_unexpected_shape" });
+  if (row.already_instructed === true) return json(200, { result: "already_instructed" });
+  if (row.already_instructed !== false || typeof row.storage_path !== "string" || row.storage_path.length === 0) {
+    return json(502, { error: "upstream_unexpected_shape" });
+  }
+  const digest = await digestOf(deps, row, log, "an instruction confirm");
+  if (digest === null) return json(502, { error: "storage_error" });
+  const r = await deps.serviceRpc("complete_after_release_file_view", { p_confirmation_id: confirmationRef, p_content_sha256: digest });
+  if (r.error) return allowRefusal(r.error, log, "instruction");
+  if (r.data === "content_changed") return json(409, { error: "file_view_content_changed" });
+  if (r.data !== "instructed" && r.data !== "already_instructed") return json(502, { error: "upstream_unexpected_shape" });
+  return json(200, { result: r.data });
+}
+
+/** The owner withdraws the instruction for this grant. Refused after release (`409 after_release_released`). */
+export async function withdrawAfterReleaseFileView(deps: FileViewingDeps, grantId: string): Promise<Response> {
+  const log = deps.log ?? (() => undefined);
+  const r = await deps.rpc("withdraw_after_release_file_view", { p_grant_id: grantId });
+  if (r.error) return allowRefusal(r.error, log, "withdraw instruction");
+  if (r.data !== "withdrawn" && r.data !== "not_instructed") return json(502, { error: "upstream_unexpected_shape" });
   return json(200, { result: r.data });
 }
 

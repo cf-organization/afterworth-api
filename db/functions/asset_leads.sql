@@ -1,9 +1,32 @@
 -- ════════════════════════════════════════════════════════════════════════════════════════════════
 -- ASSET LEADS — a survivor's report that the estate may hold something, until an executor verifies it.
--- Migration 0073. Source of truth — re-apply on DB reset.
+-- Migration 0073, with its list_asset_leads (migration 0076) and its asset_lead_can_review_document
+-- (migration 0082) each REPLACED IN PLACE by the current one.
+-- Source of truth — re-apply on DB reset.
 --
--- Everything below the line is the migration's own text, from its first statement to its last, with
--- the prerequisite guard removed (test/assetLeads.test.ts holds the two to byte equality). The rule,
+-- ★ list_asset_leads IS DEFINED HERE EXACTLY ONCE, AND IT IS 0076'S. 0073's own definition showed an
+--   evidence title whenever the document was accessible at all; 0076 replaced it so that a title follows
+--   the Vault. This file does not carry 0073's definition anywhere, so applying it — by itself, as one
+--   batch or statement by statement, to the end or stopped partway — never installs the earlier rule,
+--   not even for a moment.
+--   · 0076's routine calls vault_document_disclosure, from death_evidence_read.sql (0074). On a database
+--     that lacks it, list_asset_leads REFUSES every call until that file is applied. It never falls
+--     back to the earlier rule.
+--   · Re-running MIGRATION 0073 is a different thing and is NOT safe on a database that has 0076: the
+--     migration still carries its own definition. Historical migrations are not edited.
+--
+-- ★ asset_lead_can_review_document IS DEFINED HERE EXACTLY ONCE, AND IT IS 0082'S. 0073's own helper
+--   also answered true for the executor's own claim-evidence upload, which the Vault cannot open; 0082
+--   removed that case, so the helper is the Vault's own file-open decision and nothing else. This file
+--   does not carry 0073's helper anywhere, so applying it — by itself, as one batch or statement by
+--   statement, to the end or stopped partway — never brings the own-upload case back. Re-running
+--   MIGRATION 0073 would, and for that reason too is NOT safe on a database that has 0082.
+--
+-- Everything below the line is migration 0073's own text, from its first statement to its last, with
+-- the prerequisite guard removed — EXCEPT two sections, each replaced in place by a later migration's
+-- own text for that routine, unaltered: asset_lead_can_review_document (0082) and list_asset_leads
+-- (0076). test/assetLeads.test.ts holds the whole file to byte equality with those three migrations.
+-- The rule,
 -- who sees what, and why a designation gates this read are recorded once, at the top of the migration,
 -- and in docs/asset-leads.md.
 -- ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -208,13 +231,14 @@ as $function$
 $function$;
 revoke execute on function public.asset_lead_document_disclosed(uuid, uuid) from public, anon, authenticated, service_role;
 
--- ── asset_lead_can_review_document(document, estate, person) → boolean ──────────────────  [INTERNAL]
--- "Can this person actually READ THE FILE, under the permissions that already exist?" A title or a
--- details grant is NOT review. True only when the document belongs to the estate AND one of:
---   · 0072's own resolver would let them open it (`file_open_resolve`: a live file-view approval on an
---     eligible full-detail grant for the document's current file — or the owner);
---   · it is their OWN upload in the estate's claim-evidence folder and they are a fiduciary of the
---     estate — exactly the files the storage read policy already serves them.
+-- ── asset_lead_can_review_document(document, estate, person) → boolean, the Vault's own answer ──  [INTERNAL]
+-- "Can this person open THIS FILE through the Vault, right now?" A title or a details grant is NOT
+-- review, and neither is having uploaded the file. True only when the document belongs to the estate
+-- AND the Vault's own resolver would let this person open it (`file_open_resolve`: the owner; a live
+-- file-view approval on an eligible full-detail grant for the document's current file; or, where 0078
+-- is installed, an effective after-release instruction). There is no other case.
+-- ★ ONE ANSWER, TWO READERS. `list_asset_leads` shows it as `reviewable`; `verify_asset_lead` asks it
+--   again for every selected document while it holds 0072's estate lock.
 -- ★ A PURE CHECK. It records no open attempt, writes no audit event and consumes nothing: it calls the
 --   resolver, never `authorize_document_file_open`.
 create or replace function public.asset_lead_can_review_document(p_doc uuid, p_estate uuid, p_user uuid)
@@ -227,10 +251,7 @@ as $function$
   select exists (
     select 1 from public.documents d
      where d.id = p_doc and d.estate_id = p_estate and p_user is not null
-       and (exists (select 1 from public.file_open_resolve(p_user, d.id))
-            or (d.owner_id = p_user
-                and position('estates/' || d.estate_id::text || '/claim-evidence/' in coalesce(d.storage_path, '')) = 1
-                and public.is_estate_executor(d.estate_id, p_user))));
+       and exists (select 1 from public.file_open_resolve(p_user, d.id)));
 $function$;
 revoke execute on function public.asset_lead_can_review_document(uuid, uuid, uuid) from public, anon, authenticated, service_role;
 
@@ -297,19 +318,7 @@ $function$;
 revoke execute on function public.submit_asset_lead(uuid, text, text) from public, anon, service_role;
 grant  execute on function public.submit_asset_lead(uuid, text, text) to authenticated;
 
--- ── list_asset_leads(estate) → jsonb ────────────────────────────────────────────────────────────
--- ★ WHAT EACH PERSON GETS IS DECIDED PER LEAD, AND ABSENCE IS THE DECISION. For a lead the caller only
---   submitted, the keys that describe the investigation (submitter_role, assigned, evidence, asset_id,
---   recovery) are NOT PRESENT — not null, absent — so a client cannot tell "nothing yet" from "not
---   yours to know". `asset_id` and `recovery` exist for the executor alone.
--- ★ WHO REPORTED IT. The executor alone is given the reporter's DISPLAY NAME (`submitter_name`, or null
---   when they have none) and, when a lead is assigned, the professional's id and display name
---   (`assignee`). The assigned professional is given the capacity it was reported in and no name key at
---   all. An address or a reporter's user id never leaves this function.
--- ★ AN ATTACHMENT IS LISTED ONLY FOR A VIEWER THE VAULT ALREADY DISCLOSES IT TO, with its title and
---   whether that viewer can actually read the file (`reviewable`). There is NO count: the number of
---   attachments a viewer cannot see is not theirs to know. Being assigned a lead grants nothing in the
---   Vault.
+-- ── list_asset_leads(estate) → jsonb, with evidence titles that follow the Vault ─────────────────
 create or replace function public.list_asset_leads(p_estate_id uuid)
  returns jsonb
  language plpgsql
@@ -338,15 +347,21 @@ begin
                   jsonb_build_object(
                     'submitter_role', l.submitter_role,
                     'assigned', l.assigned_professional_id is not null,
+                    -- 0076: each attachment is shown exactly as the Vault shows this viewer its document
+                    -- (vault_document_disclosure): 'none' — left out, nothing says it exists; 'row' — listed
+                    -- with its title withheld; 'title' — listed with its real title.
                     'evidence', coalesce((
                        select jsonb_agg(jsonb_build_object(
-                                'doc_id', e.doc_id, 'title', d.title,
+                                'doc_id', e.doc_id,
+                                'title', case when s.shown = 'title' then d.title else null end,
                                 'reviewable', public.asset_lead_can_review_document(e.doc_id, l.estate_id, v_uid))
                               order by e.attached_at, e.doc_id)
                          from public.asset_lead_evidence e
                          join public.documents d on d.id = e.doc_id
+                         cross join lateral (select public.vault_document_disclosure(e.doc_id) as shown) s
                         where e.lead_id = l.id
-                          and public.asset_lead_document_disclosed(e.doc_id, l.estate_id)), '[]'::jsonb))
+                          and d.estate_id = l.estate_id
+                          and s.shown in ('row', 'title')), '[]'::jsonb))
                 else '{}'::jsonb end
              || case when r.relation = 'executor' then
                   jsonb_build_object(

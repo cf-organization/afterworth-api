@@ -38,6 +38,7 @@ import {
   AuthError,
 } from "../../lib/auth.js";
 import { readOpenableDocumentIds } from "../../lib/vault/fileViewing.js";
+import { type CallerGrantRow, effectiveTierResolver, showsRealTitle } from "../../lib/vault/documentDisclosure.js";
 
 interface DocumentsRequestBody {
   estateId: string;
@@ -58,13 +59,6 @@ interface DocumentRow {
   created_at: string | null;
   sensitivity: string; // 5-level ladder (low|medium|high|restricted|sealed)
   doc_subtype: string | null; // fine client subtype (0035); coarse doc_type is derived from it
-}
-
-// The caller's own active grants in this estate (RLS scopes to grantee = auth.uid()).
-interface GrantRow {
-  document_id: string | null;
-  category: string | null;
-  visibility_tier: string;
 }
 
 const UUID_RE =
@@ -113,7 +107,7 @@ function authErrorResponse(err: AuthError): Response {
  * because the DB vocabulary matches the iOS DocumentCategory raw values exactly.
  */
 function toWire(row: DocumentRow, tier: string, canOpenFile: boolean): Record<string, unknown> {
-  const full = tier === "full_detail";
+  const full = showsRealTitle(tier);
   return {
     id: row.id,
     estateId: row.estate_id,
@@ -207,26 +201,13 @@ export async function POST(req: Request): Promise<Response> {
     return errorResponse(502, "upstream_error");
   }
 
-  const perDocTier = new Map<string, string>();
-  let categoryDocTier: string | null = null;
-  for (const g of (grantData ?? []) as GrantRow[]) {
-    if (g.document_id) {
-      perDocTier.set(g.document_id, g.visibility_tier);
-    } else if (g.category === "estate_documents") {
-      categoryDocTier = g.visibility_tier;
-    }
-  }
-
   // Resolve the field-masking tier per row (mirrors can_access_document):
   // owner/creator -> full_detail; else per-doc grant -> category grant ->
   // masked-by-default ('hidden'). RLS guarantees a non-owner row has a grant, so
   // the 'hidden' default only fires defensively (safe-by-default, never leaks).
-  const effectiveTier = (row: DocumentRow): string => {
-    if (row.owner_id && row.owner_id.toLowerCase() === callerId) {
-      return "full_detail";
-    }
-    return perDocTier.get(row.id) ?? categoryDocTier ?? "hidden";
-  };
+  // The rule itself lives in lib/vault/documentDisclosure.ts, unchanged, so it can be executed
+  // against a real database beside public.vault_document_disclosure (migration 0074).
+  const effectiveTier = effectiveTierResolver((grantData ?? []) as CallerGrantRow[], callerId);
 
   const rows = (data ?? []) as DocumentRow[];
   // Which rows the caller could open right now. Empty on a database without 0072, and on any error.
