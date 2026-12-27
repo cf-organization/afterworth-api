@@ -192,8 +192,10 @@ jobs:
       - name: Recovery claim drafts (container)
         run: npm run verify:recovery-claim-drafts
 
-      # Lead tasks (Block 5, migration 0077, stacked on 0073). Builds a throwaway Postgres from
-      # db/bootstrap + 0064–0069, 0071, 0072, 0073 and 0077 — not 0074, 0075 or 0076 — drives leads
+      # Lead tasks (Block 5, migration 0077). Builds a throwaway Postgres by the documented fresh
+      # install — db/bootstrap, then every migration from 0061 in numeric order, so 0077 goes in after
+      # 0076 and before 0078, 0080 and 0082 — holds the runbook's rollback to a second container built
+      # the same way with only 0077 left out, drives leads
       # through 0073's real routines, and proves: an executor creates a task for the lead's assigned
       # professional through 0073's lead door; only that professional — while still the lead's assignee —
       # sees it and can save a finding and complete it; everyone else, the executor included, gets one

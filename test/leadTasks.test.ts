@@ -72,7 +72,6 @@ describe("what 0077 creates, and what it never touches", () => {
   });
   it("is independent of 0074, 0075 and 0076", () => {
     for (const name of ["list_death_verification_evidence", "vault_document_disclosure", "asset_recovery", "claim_draft", "death_verification"]) expect(sql).not.toContain(name);
-    expect(readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => /^007[456]_/.test(f))).toEqual([]);
     expect(runbook).toMatch(/Independent of 0074, 0075 and 0076/);
   });
   it("names no document, title, evidence, grant or Vault routine", () => {

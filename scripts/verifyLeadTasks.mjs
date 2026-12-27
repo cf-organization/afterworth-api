@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 /**
- * LEAD TASKS (Block 5) — local verification (migration 0077, stacked on 0073).
+ * LEAD TASKS (Block 5) — local verification (migration 0077).
  * ════════════════════════════════════════════════════════════════════════════════════════════════
- * Builds a throwaway Postgres container from db/bootstrap + 0064–0069, 0071, 0072, 0073 and 0077 — NOT
- * 0074, 0075 or 0076 — seeds SYNTHETIC people (fixed uuids, example.test addresses — nobody real),
+ * Builds a throwaway Postgres container by the documented fresh install (db/bootstrap/README.md):
+ * platform shim → db/bootstrap in numeric order → EVERY db/migrations/0061+ in numeric order. 0077 is
+ * applied where it belongs — after 0076, before 0078 — and the task rules are then proven on the whole
+ * schema, 0075, 0076, 0078, 0080 and 0082 included. It seeds SYNTHETIC people (fixed uuids, example.test
+ * addresses — nobody real),
  * releases the estate the way the 0073 verifier does (an `estate_lifecycle` row in state 'released'),
  * and drives leads through 0073's REAL routines before proving what docs/lead-tasks.md says: who may
  * create, see and act on a task; the one byte-identical refusal; that every change of a lead's
@@ -14,8 +17,14 @@
  * no Vault access, no document in any response, no lead status, asset, total or recovery.
  *
  * ★ auth.uid() READS A SESSION SETTING — verification-only. Every call is its own psql connection.
- * ★ IT CANNOT BE POINTED AT A REAL DATABASE. It talks only to the container it created (aw-b5-…),
- *   through `docker exec`, and removes it in `finally`.
+ * ★ THE ROLLBACK IS HELD TO A CONTROL. A second throwaway container is built from the same sources with
+ *   ONLY 0077 left out; after the runbook's rollback the database must have the same routine and table
+ *   snapshot as that control, so "everything else as before" includes 0078, 0080 and 0082.
+ * ★ THE FIXTURE LEAD IS CONFIRMED ON A DOCUMENT THE EXECUTOR CAN OPEN THROUGH THE VAULT (an owner document,
+ *   a full-detail grant and the owner's file-view approval). Since 0082 an executor's own claim-evidence
+ *   upload does not confirm a lead.
+ * ★ IT CANNOT BE POINTED AT A REAL DATABASE. It talks only to the containers it created (aw-b5-…),
+ *   through `docker exec`, and removes them in `finally`.
  * ★ EXITS 2 WITHOUT DOCKER. ★ POSITIVE CONTROLS FIRST.
  *
  * Usage: node scripts/verifyLeadTasks.mjs [--keep] [--migration <alternative 0077>] [--mutants [--shard k/n] [--only <text>]]
@@ -33,6 +42,8 @@ const SELF = fileURLToPath(import.meta.url);
 const ROOT = resolve(dirname(SELF), '..');
 const BOOT = join(ROOT, 'db/bootstrap');
 const MIGS = readdirSync(join(ROOT, 'db/migrations'));
+/** The documented order: every migration from 0061, by number. */
+const ORDER = MIGS.filter((f) => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) >= 61).sort();
 const find = (prefix) => { const f = MIGS.find((m) => m.startsWith(prefix)); if (!f) throw new Error(`migration ${prefix}* not found`); return join(ROOT, 'db/migrations', f); };
 const migArg = process.argv.indexOf('--migration');
 const M0077 = migArg >= 0 && process.argv[migArg + 1] ? resolve(process.argv[migArg + 1]) : find('0077_');
@@ -170,8 +181,12 @@ if (process.argv.includes('--mutants')) {
 
 const CONTAINER = `aw-b5-lead-tasks-${process.pid}`;
 const KEEP = process.argv.includes('--keep');
-const rm = () => { if (!KEEP) spawnSync('docker', ['rm', '-f', CONTAINER], { stdio: 'ignore' }); };
-const exec = (args, input) => spawnSync('docker', ['exec', '-i', CONTAINER, 'psql', '-U', 'postgres', '-X', '-v', 'ON_ERROR_STOP=1', '-q', ...args, '-f', '-'], { input, encoding: 'utf8' });
+/** The control: the same fresh install with only 0077 left out. Built for the rollback comparison. */
+const CONTROL = `aw-b5-lead-tasks-control-${process.pid}`;
+/** The container the query helpers below talk to. Switched to CONTROL only while its snapshot is read. */
+let ACTIVE = CONTAINER;
+const rm = () => { if (!KEEP) for (const c of [CONTAINER, CONTROL]) spawnSync('docker', ['rm', '-f', c], { stdio: 'ignore' }); };
+const exec = (args, input) => spawnSync('docker', ['exec', '-i', ACTIVE, 'psql', '-U', 'postgres', '-X', '-v', 'ON_ERROR_STOP=1', '-q', ...args, '-f', '-'], { input, encoding: 'utf8' });
 const psql = (sql) => exec([], sql);
 const must = (r, what) => { if (r.status !== 0) throw new Error(`${what} failed: ${((r.stderr || '') + (r.stdout || '')).replace(/\s+/g, ' ').slice(0, 800)}`); };
 const errOf = (r) => ((r.stderr || '').split('\n').find((l) => /ERROR:/.test(l)) ?? 'error').replace(/^.*ERROR:\s*/, '').trim();
@@ -203,7 +218,7 @@ const ESTATE = '0e770000-0000-4000-8000-000000000001', ESTATE2 = '0e770000-0000-
 const D = (n) => `0d770000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const DOC_J = D(1), DOC_J2 = D(2), DOC_AV = D(3), DOC_TA = D(4), DOC_OWN = D(5), DOC_SEALED = D(6);
 const TITLE = { [DOC_J]: 'Credit union statement QPL-1', [DOC_J2]: 'Brokerage letter QPL-2', [DOC_AV]: 'Avery viewable deed QPL-3', [DOC_TA]: 'Avery title-only policy QPL-4', [DOC_OWN]: 'Owner private note QPL-5', [DOC_SEALED]: 'Sealed will QPL-6' };
-const GRANT_AV = '0b770000-0000-4000-8000-000000000001', GRANT_TA = '0b770000-0000-4000-8000-000000000002';
+const GRANT_AV = '0b770000-0000-4000-8000-000000000001', GRANT_TA = '0b770000-0000-4000-8000-000000000002', GRANT_J2 = '0b770000-0000-4000-8000-000000000003';
 const NO_TASK = '0f770000-0000-4000-8000-000000000999';
 const NAMES = { [JORDAN]: 'JORDAN', [AVERY]: 'AVERY', [BLAKE]: 'BLAKE', [ESTATE]: 'ESTATE' };
 const redact = (s) => String(s).replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (u) => NAMES[u] ? `<${NAMES[u]}>` : '<id>').replace(/\d{4}-\d{2}-\d{2}T[\d:.]+\+00:00/g, '<time>');
@@ -260,15 +275,24 @@ try {
   must(psql(readFileSync(join(BOOT, 'testing/PLATFORM_SHIM_NOT_PRODUCTION.sql'), 'utf8')), 'platform shim');
   const phases = readdirSync(BOOT).filter((f) => /^\d+_.*\.sql$/.test(f)).sort((a, b) => Number(a.split('_')[0]) - Number(b.split('_')[0]));
   for (const f of phases) must(psql(readFileSync(join(BOOT, f), 'utf8')), `bootstrap ${f}`);
-  for (const p of ['0064_', '0065_', '0066_', '0067_', '0068_', '0069_', '0071_', '0072_', '0073_']) must(psql(readFileSync(find(p), 'utf8')), `migration ${p}`);
-  check(q(`select count(*) from pg_proc where proname in ('list_death_verification_evidence', 'get_asset_recovery', 'save_recovery_claim_draft', 'list_asset_recoveries')`) === '0' && q(`select to_regclass('public.asset_recovery_claim_drafts') is null`) === 't',
-    'the database has no 0074 or 0075 object — what follows proves 0077 stands on 0073 alone');
-  must(psql(`alter table storage.objects add column if not exists metadata jsonb, add column if not exists created_at timestamptz default now();
+  // ══ the documented fresh install, up to (not including) 0077 ══
+  // Local stand-ins for what a hosted project supplies, applied where the other verifiers apply them: just
+  // before 0073 (earlier they would trip 0063's own default-privilege guard). auth.users.raw_user_meta_data
+  // is read by 0061's new-user trigger and is absent from the test shim's users table.
+  const STAND_INS = `alter table auth.users add column if not exists raw_user_meta_data jsonb;
+    alter table storage.objects add column if not exists metadata jsonb, add column if not exists created_at timestamptz default now();
     insert into storage.buckets (id, name) values ('documents', 'documents') on conflict do nothing;
     create or replace function auth.uid() returns uuid language sql stable as $fn$ select nullif(current_setting('app.uid', true), '')::uuid $fn$;
     alter role service_role bypassrls;
     alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
-    alter default privileges in schema public grant all on tables to anon, authenticated, service_role;`), 'verification overrides');
+    alter default privileges in schema public grant all on tables to anon, authenticated, service_role;`;
+  const applyInOrder = (files, into) => { for (const f of files) { if (f.startsWith('0073_')) must(psql(STAND_INS), 'verification overrides'); must(exec(['-1'], readFileSync(join(ROOT, 'db/migrations', f), 'utf8')), `migration ${f}`); into.push(f.slice(0, 4)); } };
+  const applied = [];
+  const AT = ORDER.findIndex((f) => f.startsWith('0077_'));
+  if (AT < 0) throw new Error('migration 0077_* not found in db/migrations');
+  applyInOrder(ORDER.slice(0, AT), applied);
+  check(['0072', '0073', '0074', '0075', '0076'].every((n) => applied.includes(n)) && applied.every((n) => n < '0077') && q(`select count(*) from pg_proc where proname in ('list_death_verification_evidence', 'get_asset_recovery', 'save_recovery_claim_draft', 'list_asset_recoveries')`) === '4' && q(`select to_regclass('public.asset_recovery_claim_drafts') is not null`) === 't',
+    `scan set: every migration below 0077 is applied first, by number (${applied.length}: ${applied.join(' ')}) — 0074 and 0075's objects are present`);
   for (const [id, email, name] of [[OWNER, 'owner', 'Dana Pilot'], [JORDAN, 'jordan', 'Jordan Executor'], [AVERY, 'avery', 'Avery Accountant'], [BLAKE, 'blake', 'Blake Solicitor'], [RILEY, 'riley', 'Riley Pilot'], [TRUSTEE, 'trustee', 'Tess Trustee'], [STRANGER, 'stranger', 'Sam Stranger'], [OTHER_OWNER, 'other-owner', 'Olive Owner'], [OTHER_EXEC, 'other-executor', 'Omar Executor']]) {
     must(psql(`insert into auth.users (id, email, email_confirmed_at) values ('${id}', '${email}@example.test', now()) on conflict do nothing;
       insert into public.profiles (id, email, full_name) values ('${id}', '${email}@example.test', ${lit(name)}) on conflict (id) do update set full_name = excluded.full_name;`), 'user');
@@ -281,7 +305,7 @@ try {
     insert into public.estate_asset_subtype (subtype, parent_category, display_name, is_active) values ('savingsAccount', 'bankAccount', 'Savings account', true) on conflict do nothing;
     ${member(ESTATE, RILEY, 'beneficiary')} ${member(ESTATE, AVERY, 'professional_delegate')} ${member(ESTATE, BLAKE, 'professional_delegate')}
     ${designate(ESTATE, JORDAN)} ${designate(ESTATE, TRUSTEE, 'trustee')} ${designate(ESTATE2, OTHER_EXEC, 'executor', OTHER_OWNER)}
-    ${docRow(DOC_J, JORDAN, { kind: 'claim-evidence' })} ${docRow(DOC_J2, JORDAN, { kind: 'claim-evidence' })}
+    ${docRow(DOC_J, JORDAN, { kind: 'claim-evidence' })} ${docRow(DOC_J2, OWNER)}
     ${docRow(DOC_AV, OWNER)} ${docRow(DOC_TA, OWNER)} ${docRow(DOC_OWN, OWNER)} ${docRow(DOC_SEALED, OWNER, { sensitivity: 'sealed' })}
     -- Avery can OPEN DOC_AV (full-detail grant + the owner's live file-view approval) and only see the title of DOC_TA.
     insert into public.access_grants (id, estate_id, grantee_user_id, grantee_role, document_id, category, visibility_tier, release_condition, status, granted_by_user_id) values
@@ -289,13 +313,19 @@ try {
       ('${GRANT_TA}', '${ESTATE}', '${AVERY}', 'professional_delegate', '${DOC_TA}', null, 'full_detail', 'immediately', 'active', '${OWNER}');
     insert into public.document_file_view_approvals (estate_id, document_id, grantee_user_id, grant_id, file_version, content_sha256, approved_by_user_id) values
       ('${ESTATE}', '${DOC_AV}', '${AVERY}', '${GRANT_AV}', 1, '${'a'.repeat(64)}', '${OWNER}');
+    -- Jordan (the executor) can OPEN DOC_J2 through the Vault: the owner's document, a full-detail grant and the
+    -- owner's live file-view approval. It is what the fixture lead L2 is confirmed on (0082's rule).
+    insert into public.access_grants (id, estate_id, grantee_user_id, grantee_role, document_id, category, visibility_tier, release_condition, status, granted_by_user_id) values
+      ('${GRANT_J2}', '${ESTATE}', '${JORDAN}', 'beneficiary', '${DOC_J2}', null, 'full_detail', 'immediately', 'active', '${OWNER}');
+    insert into public.document_file_view_approvals (estate_id, document_id, grantee_user_id, grant_id, file_version, content_sha256, approved_by_user_id) values
+      ('${ESTATE}', '${DOC_J2}', '${JORDAN}', '${GRANT_J2}', 1, '${'9'.repeat(64)}', '${OWNER}');
     insert into public.access_grants (estate_id, grantee_user_id, grantee_role, document_id, category, visibility_tier, release_condition, status, granted_by_user_id) values
       ('${ESTATE}', '${RILEY}', 'beneficiary', null, 'estate_inventory', 'category_summary', 'immediately', 'active', '${OWNER}'),
       ('${ESTATE}', '${BLAKE}', 'professional_delegate', null, 'estate_inventory', 'full_detail', 'immediately', 'active', '${OWNER}');
     insert into public.estate_assets (estate_id, created_by, category, subtype, label, sensitivity, approximate_value_cents, currency)
       values ('${ESTATE}', '${OWNER}', 'bankAccount', 'savingsAccount', 'Everyday savings', 'low', 100000, 'USD');
     insert into public.estate_lifecycle (estate_id, state) values ('${ESTATE}', 'released'), ('${ESTATE2}', 'released');`), 'synthetic estates, people, documents and grants');
-  say(`bootstrap applied: ${phases.length} phases + 0064–0069, 0071, 0072, 0073 (no 0074, 0075, 0076)`);
+  say(`fresh install so far: ${phases.length} bootstrap phases + ${applied.join(' ')} — 0077 is next`);
 
   const firstRow = (sql) => { const r = run(undefined, sql); if (!r.ok) throw new Error(`runbook query failed: ${r.err}`); return (r.rows[0] ?? []).join(' | '); };
   const OURS = "('prepare_asset_lead_task', 'create_asset_lead_task', 'list_asset_lead_tasks', 'save_asset_lead_task_finding', 'complete_asset_lead_task', 'asset_lead_task_for_action', 'asset_leads_assignment_epoch', 'asset_lead_tasks_completed_guard')";
@@ -303,7 +333,7 @@ try {
   const tablesFp = () => q(`select md5(coalesce(string_agg(c.oid::regclass::text || c.relkind::text || coalesce(c.relacl::text, '-') || c.relrowsecurity::text, ',' order by c.oid::regclass::text), '')) || ':' || (select count(*) from pg_policies) || ':' || (select count(*) from pg_trigger where not tgisinternal and tgname not in ('asset_leads_assignment_epoch', 'asset_lead_tasks_completed_guard')) || ':' || (select md5(string_agg(column_name || data_type || coalesce(column_default, '') || is_nullable, ',' order by table_name, ordinal_position)) from information_schema.columns where table_schema = 'public' and not (table_name = 'asset_leads' and column_name = 'assignment_epoch') and table_name <> 'asset_lead_tasks') from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname not like 'asset_lead_tasks%'`);
 
   // ══ P · applying 0077 ══
-  say('\n── P · 0077 applies after 0073: one table, one column and two triggers, eight routines — nothing else ──');
+  say('\n── P · 0077 applies in its place (after 0076, before 0078): one table, one column and two triggers, eight routines — nothing else ──');
   check(firstRow(runbookSql('preflight-0077')) === '0 | 0 | read committed', `the runbook preflight, before applying: ${firstRow(runbookSql('preflight-0077'))}`);
   check(/does not exist/.test(run(JORDAN, listSql(ESTATE)).err), 'before 0077 the list does not exist');
   // A lead that exists BEFORE 0077 (inserted directly; it is only there to receive the new column's default).
@@ -320,6 +350,16 @@ try {
   must(psql(`delete from public.asset_leads where id = '${PRE_LEAD}';`), 'remove the pre-existing lead');
   check(fingerprint() === fpBefore, 'every other routine — every 0073 routine included — is byte-identical, privileges included');
   check(tablesFp() === tfpBefore, 'every other table, privilege, RLS setting, policy and trigger is unchanged');
+  applied.push('0077');
+
+  // ══ the rest of the documented order: everything after 0077 — 0078, 0080 and 0082 among them ══
+  applyInOrder(ORDER.slice(AT + 1), applied);
+  say(`fresh install complete: ${applied.join(' ')}`);
+  const NEED = ['0073', '0075', '0076', '0077', '0078', '0080', '0082'];
+  check(NEED.every((n) => applied.includes(n)) && applied.join() === [...applied].sort().join() && applied.length === ORDER.length,
+    `★ the documented order: all ${ORDER.length} migrations from 0061 applied by number — ${NEED.join(' → ')}; every task check below runs on this schema`);
+  const fpFull = fingerprint();
+  check(fpFull !== fpBefore, 'POSITIVE CONTROL (snapshot): the routine snapshot CHANGED when 0078, 0080 and 0082 were applied — so it can see a later migration that went missing');
 
   try {
   // ══ setup through 0073's real routines ══
@@ -470,6 +510,9 @@ try {
   check(fullError(JORDAN, listSql(null)) === refList && taskRow(T2) === tRow2c, 'c · a null estate is the same refusal; none of those calls changed the task');
   const lb0 = list(BLAKE);
   check(lb0.viewer === 'professional' && lb0.tasks.length === 0 && fullError(BLAKE, saveSql(T2, 2, 'x')) === refSave, 'c · Blake (a professional, not assigned): an empty list, and task_not_found on Avery\'s task');
+  const laText = list(AVERY).raw, heldText = taskOf(list(AVERY), T2);
+  check(keys(lb0) === 'tasks,viewer' && [heldText?.instructions, heldText?.finding, heldText?.lead_summary, T2].every((t) => !!t && laText.includes(t) && !lb0.raw.includes(t)),
+    'c · Blake\'s whole answer is { viewer, tasks: [] } and carries none of the task\'s instructions, finding, lead summary or id (control: Avery\'s answer carries all four)');
   const noSession = [listSql(ESTATE), saveSql(T2, 2, 'x'), completeSql(T2, 2), createSql(L1, 'x'), prepareSql(L1)].map((sql) => fullError(null, sql));
   check(noSession.every((e) => /42501: auth_required/.test(firstLine(e))), 'no session: 42501 auth_required on all five');
   for (const [role, uid] of [['anon', null], ['service_role', null], ['service_role', AVERY]]) {
@@ -581,9 +624,40 @@ try {
   } catch (e) { check(false, `verification threw: ${e.message.slice(0, 300)}`); }
 
   // ══ the runbook's own SQL ══
-  say('\n── the runbook: rollback, and applying again ──');
+  say('\n── the runbook: rollback (held to a control built without 0077), and applying again ──');
+  // The control: the same shim, bootstrap, stand-ins and migrations, in the same order, with ONLY 0077 left out.
+  const routineLines = () => run(undefined, `select p.oid::regprocedure::text || ' ' || md5(p.prosrc) || ' ' || coalesce(p.proacl::text, '-') from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' order by 1`).rows.map((r) => r[0]);
+  const tableLines = () => run(undefined, `select line from (
+      select c.oid::regclass::text || ' ' || c.relkind::text || ' ' || coalesce(c.relacl::text, '-') || ' rls=' || c.relrowsecurity::text as line from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public'
+      union all select 'column ' || table_name || '.' || column_name || ' ' || data_type || ' ' || coalesce(column_default, '-') || ' ' || is_nullable from information_schema.columns where table_schema = 'public'
+      union all select 'trigger ' || t.tgrelid::regclass::text || '.' || t.tgname || ' ' || t.tgfoid::regproc::text || ' ' || t.tgtype::text from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where not t.tgisinternal and n.nspname = 'public'
+      union all select 'policy ' || tablename || '.' || policyname || ' ' || cmd || ' ' || coalesce(qual, '-') || ' ' || coalesce(with_check, '-') from pg_policies where schemaname = 'public') x order by 1`).rows.map((r) => r[0]);
+  must(spawnSync('docker', ['run', '-d', '--name', CONTROL, '-e', 'POSTGRES_PASSWORD=verify', 'postgres:16'], { encoding: 'utf8' }), 'docker run (control)');
+  for (let i = 0; i < 60; i++) { if (spawnSync('docker', ['exec', CONTROL, 'pg_isready', '-U', 'postgres'], { stdio: 'ignore' }).status === 0) break; await sleep(1000); }
+  await sleep(1500);
+  const control = { applied: [] };
+  ACTIVE = CONTROL;
+  try {
+    must(psql(readFileSync(join(BOOT, 'testing/PLATFORM_SHIM_NOT_PRODUCTION.sql'), 'utf8')), 'platform shim (control)');
+    for (const f of phases) must(psql(readFileSync(join(BOOT, f), 'utf8')), `bootstrap ${f} (control)`);
+    applyInOrder(ORDER.filter((f) => !f.startsWith('0077_')), control.applied);
+    Object.assign(control, { fp: fingerprint(), tfp: tablesFp(), routines: routineLines(), tables: tableLines(), ours: q(`select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname in ${OURS}`) });
+  } finally { ACTIVE = CONTAINER; }
+  check(control.applied.join() === applied.filter((n) => n !== '0077').join() && control.applied.length === ORDER.length - 1 && ['0078', '0080', '0082'].every((n) => control.applied.includes(n)) && control.ours === '0',
+    `the control: the same ${control.applied.length} migrations in the same order with only 0077 left out (0078, 0080 and 0082 present; none of 0077's routines)`);
+  // POSITIVE CONTROL for the unfiltered comparison: before the rollback it DOES see 0077's objects, and only those.
+  const extraRoutines = routineLines().filter((x) => !control.routines.includes(x)), extraTables = tableLines().filter((x) => !control.tables.includes(x));
+  const OUR_NAMES = OURS.replace(/[()' ]/g, '').split(',');
+  check(extraRoutines.length === 8 && extraRoutines.every((x) => OUR_NAMES.some((n) => x.startsWith(`${n}(`))) && extraTables.some((x) => x.startsWith('asset_lead_tasks ')) && extraTables.some((x) => x.startsWith('column asset_leads.assignment_epoch ')) && extraTables.filter((x) => x.startsWith('trigger ')).length === 2 && extraTables.every((x) => /asset_lead_tasks|assignment_epoch/.test(x)) && control.routines.every((x) => routineLines().includes(x)),
+    `POSITIVE CONTROL (unfiltered comparison): before the rollback the database differs from the control by exactly 0077's eight routines and its own table, column and two triggers (${extraTables.length} lines, every one naming them) — and holds every routine the control holds, 0078, 0080 and 0082's included`);
   must(psql(runbookSql('rollback-0077')), 'runbook rollback');
-  check(firstRow(runbookSql('preflight-0077')) === '0 | 0 | read committed' && fingerprint() === fpBefore && tablesFp() === tfpBefore && q(`select count(*) from information_schema.columns where table_name = 'asset_leads' and column_name = 'assignment_epoch'`) === '0', 'rollback removes the eight routines, the table, both triggers and the column, and leaves every 0073 object and everything else exactly as before');
+  const firstDiff = (a, b) => { const A = new Set(a), B = new Set(b); return a.find((x) => !B.has(x)) ?? b.find((x) => !A.has(x)) ?? null; };
+  const afterRoutines = routineLines(), afterTables = tableLines();
+  const dR = firstDiff(afterRoutines, control.routines), dT = firstDiff(afterTables, control.tables);
+  if (dR != null || dT != null) say(`     FIRST DIFFERENCE after rollback vs the control — routine: ${dR ?? 'none'} · table: ${dT ?? 'none'}`);
+  check(fingerprint() === control.fp && tablesFp() === control.tfp && dR == null && dT == null && afterRoutines.length === control.routines.length && afterRoutines.length > 0,
+    `★ after the rollback the database has the control's snapshot exactly — ${afterRoutines.length} routines and ${afterTables.length} relation, column, trigger and policy lines compared one by one, with privileges and RLS; nothing filtered`);
+  check(firstRow(runbookSql('preflight-0077')) === '0 | 0 | read committed' && q(`select count(*) from information_schema.columns where table_name = 'asset_leads' and column_name = 'assignment_epoch'`) === '0', 'the runbook preflight agrees: the eight routines, the table, both triggers and the column are gone');
   must(exec(['-1'], sql0077), '0077 applied again after the rollback');
   check(firstRow(runbookSql('postcheck-0077')) === POST_EXPECTED, 'applying again restores the documented state');
   must(psql(runbookSql('rollback-0077') + `\nalter default privileges in schema public revoke execute on functions from authenticated; alter default privileges revoke execute on functions from public;`), 'default privileges withdrawn');

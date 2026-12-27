@@ -148,8 +148,9 @@ them, and 0073's `list_asset_leads` — unchanged — carries no task or finding
 
 ## Verification
 
-`npm run verify:lead-tasks` builds a throwaway local Postgres container (named `aw-b5-…`) from
-`db/bootstrap` plus 0064–0069, 0071, 0072, 0073 and 0077 — not 0074, 0075 or 0076 — seeds synthetic
+`npm run verify:lead-tasks` builds a throwaway local Postgres container (named `aw-b5-…`) by the
+documented fresh install — `db/bootstrap`, then every migration from 0061 in numeric order, so 0077 goes
+in after 0076 and before 0078, and 0080 and 0082 are present — seeds synthetic
 people, releases the estate the way the 0073 verifier does (an `estate_lifecycle` row in state
 `released`), and proves each rule above by execution, including the runbook SQL below. `--mutants`
 re-runs it against deliberately broken copies of 0077; every one must fail.
