@@ -56,7 +56,12 @@
  */
 
 export interface RpcError { code?: string; message?: string }
-export interface RpcAnswer { data: unknown; error: RpcError | null }
+export interface RpcAnswer {
+  data: unknown; error: RpcError | null;
+  /** Only when the call asked for it (`countRows`): how many rows the routine PRODUCED, as the database
+   *  reported it — independent of how many the gateway let through. Null/absent when not reported. */
+  count?: number | null;
+}
 
 /** The only routines `serviceRpc` may call. A closed list: the server connection states facts, nothing else. */
 export const ATTESTING_ROUTINES = [
@@ -73,7 +78,7 @@ export interface StoredObjectStream {
 
 export interface FileViewingDeps {
   /** Calls a routine AS THE SIGNED-IN CALLER (their JWT). Never the service role. */
-  rpc: (fn: string, args: Record<string, unknown>) => Promise<RpcAnswer>;
+  rpc: (fn: string, args: Record<string, unknown>, opts?: { countRows?: boolean }) => Promise<RpcAnswer>;
   /**
    * Calls one of the three ATTESTING routines on the API's server connection: the digest of bytes
    * this process read, and the release of a buffer it holds. Never a decision about who the caller is
@@ -261,32 +266,60 @@ export interface AfterReleaseState { eligible: boolean; instructed: boolean; wit
 export interface FileViewGrantState { grantId: string; granteeUserId: string; eligible: boolean; allowed: boolean; afterRelease: AfterReleaseState }
 export interface FileViewState { estateId: string | null; documentId: string; fileVersion: number | null; grants: FileViewGrantState[] }
 
-/** Owner-only. A `Response` is a refusal; otherwise the state. */
+/**
+ * Owner-only. A `Response` is a refusal; otherwise the state.
+ *
+ * ★ THIS ANSWER DECIDES WHETHER AN OWNER IS WARNED BEFORE REPLACING A FILE, so "nobody holds a permission"
+ *   must be something the database SAID — never what is left over when an answer could not be read:
+ *     · a success that is not a list is refused (it used to become an empty list);
+ *     · a row whose `eligible` or `allowed` is not a real boolean is refused (it used to read as false);
+ *     · the three after-release columns are all booleans, or — on a database before 0078, which has no
+ *       instructions at all — all absent on EVERY row. A partial or mixed set is refused (it used to read as
+ *       "nothing instructed");
+ *     · the list must be COMPLETE. The gateway caps how many rows a routine may return and answers 200 with
+ *       the first N; the call asks the database for the exact row count and refuses a list of any other
+ *       length, or an answer with no count.
+ *   Every refusal is 502 `upstream_unexpected_shape`: the client shows no state and decides nothing from it.
+ */
 export async function readFileViewState(deps: FileViewingDeps, documentId: string): Promise<FileViewState | Response> {
-  const r = await deps.rpc("document_file_view_state", { p_document_id: documentId });
+  const r = await deps.rpc("document_file_view_state", { p_document_id: documentId }, { countRows: true });
   if (r.error) {
     if (r.error.code === "42501") return json(403, { error: "forbidden" });
     (deps.log ?? (() => undefined))(`file_view_state: failed (${r.error.code ?? "no code"})`);
     return json(502, { error: "upstream_error" });
   }
-  const rows = Array.isArray(r.data) ? (r.data as Record<string, unknown>[]) : [];
+  const unreadable = (why: string): Response => {
+    (deps.log ?? (() => undefined))(`file_view_state: unreadable answer (${why})`);
+    return json(502, { error: "upstream_unexpected_shape" });
+  };
+  if (!Array.isArray(r.data)) return unreadable("not a list");
+  const rows = r.data as Record<string, unknown>[];
+  if (typeof r.count !== "number" || !Number.isInteger(r.count)) return unreadable("no row count");
+  if (r.count !== rows.length) return unreadable("incomplete list");
+  const AFTER = ["after_release_eligible", "after_release_instructed", "after_release_withdrawable"] as const;
   let fileVersion: number | null = null;
   let estateId: string | null = null;
+  let before0078: boolean | null = null;
   const grants: FileViewGrantState[] = [];
   for (const row of rows) {
-    if (typeof row.grant_id !== "string" || typeof row.file_version !== "number"
+    if (row === null || typeof row !== "object"
+        || typeof row.grant_id !== "string" || typeof row.file_version !== "number"
         || typeof row.estate_id !== "string" || typeof row.grantee_user_id !== "string") {
-      return json(502, { error: "upstream_unexpected_shape" });
+      return unreadable("a row that cannot be bound");
     }
+    if (typeof row.eligible !== "boolean" || typeof row.allowed !== "boolean") return unreadable("a permission flag is not a boolean");
+    const absent = AFTER.every((k) => row[k] === undefined);
+    if (!absent && !AFTER.every((k) => typeof row[k] === "boolean")) return unreadable("an after-release flag is not a boolean");
+    if (before0078 !== null && before0078 !== absent) return unreadable("rows disagree about the after-release columns");
+    before0078 = absent;
     fileVersion = row.file_version;
     estateId = row.estate_id;
     grants.push({
-      grantId: row.grant_id, granteeUserId: row.grantee_user_id, eligible: row.eligible === true, allowed: row.allowed === true,
-      afterRelease: {
-        eligible: row.after_release_eligible === true,
-        instructed: row.after_release_instructed === true,
-        withdrawable: row.after_release_withdrawable === true,
-      },
+      grantId: row.grant_id, granteeUserId: row.grantee_user_id, eligible: row.eligible, allowed: row.allowed,
+      // A database before 0078 has no instruction table: "nothing instructed" is a fact there, not a guess.
+      afterRelease: absent
+        ? { eligible: false, instructed: false, withdrawable: false }
+        : { eligible: row.after_release_eligible as boolean, instructed: row.after_release_instructed as boolean, withdrawable: row.after_release_withdrawable as boolean },
     });
   }
   return { estateId, documentId, fileVersion, grants };
